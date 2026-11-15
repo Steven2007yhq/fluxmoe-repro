@@ -432,7 +432,7 @@ Steven2007yhq/fluxmoe-repro
 - 结果：
   1. step 0–61 两侧 1,802 个 greedy token 全部一致，step 59–61 的 6,144,000 个 logits 值与请求 11 的 3,456 组层内张量全部逐位一致；step 60 请求 11 的掩码前 argmax 两侧都是 EOS，施加 `min_tokens` 掩码后都采到 13，确认此前的差异来自参考侧 EOS 掩码未对齐。
   2. step 395 回放中两臂各 12,522 个预测分别与各自长跑原件一致，唯一的选词分歧仍是 step 395 请求 15（28723 对 28733）。请求 15 在第 11 层读到的历史 K/V 只在输入位置 459 不同，该位置由 step 373 写入。
-  3. step 372–374 回放显示存储与读回不是差异来源：位置 459 的 K/V 在 step 373 写入前就已不同；更上游是第 6、8、10 层的 Q 在 RoPE 之后各有 1 个元素不同（RoPE 之前相同），都在频率 18。用 vLLM 0.29 的 `_compute_cos_sin_cache` 公式在 CPU 上重建缓存，可逐位复现 B 臂的焦点 Q/K；把 `inv_freq[18]` 下调 1 个 fp32 ulp 则可复现参考。原因是 B 臂的加载器 `pp1_long_loader.py` 在 `torch.device('cpu')` 下构建模型，RoPE cos/sin 缓存在 CPU 上算，而参考按 vLLM 原生路径在 GPU 上算；位置 459 处 \(\sin\theta\) 在 fp32 下距 BF16 舍入中点仅 \(2.4\times10^{-8}\)，1 ulp 的差异翻转了 BF16 舍入。这一差异与卸载、KV 存储和 host-KV 恢复无关。修正（B 在 GPU 上重算 RoPE 缓存）及修正后的全长复验尚未执行。
+  3. step 372–374 回放显示存储与读回不是差异来源：位置 459 的 K/V 在 step 373 写入前就已不同；更上游是第 6、8、10 层的 Q 在 RoPE 之后各有 1 个元素不同（RoPE 之前相同），都在频率 18。用 vLLM 0.29 的 `_compute_cos_sin_cache` 公式在 CPU 上重建缓存，可逐位复现 B 臂的焦点 Q/K；把 `inv_freq[18]` 下调 1 个 fp32 ulp 则可复现参考。原因是 B 臂的加载器 `pp1_long_loader.py` 在 `torch.device('cpu')` 下构建模型，RoPE cos/sin 缓存在 CPU 上算，而参考按 vLLM 原生路径在 GPU 上算；位置 459 处 \(\sin\theta\) 在 fp32 下距 BF16 舍入中点仅 \(2.4\times10^{-8}\)，1 ulp 的差异翻转了 BF16 舍入。这一差异与卸载、KV 存储和 host-KV 恢复无关。修正见 H27。
 - 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/step60-short-replay-prep.32kMOSdy/live-operation.LnRxYbHi/`、`.../step60-reference-cross-boot-prep.0L324gbt/live-reference.9BD3odYy/LIVE_REPORT.md`、`.../step395-live.qDnLDxTz/LIVE_REPORT.md`、`.../step373-short-replay-prep-r2.f1Jf7uIn/STEP373_LIVE_REPORT.md`
 
 ### H26 真实 FMBF 投影的长码统计
@@ -447,3 +447,16 @@ Steven2007yhq/fluxmoe-repro
 - 交付包 SHA256：本机运行，无交付包
 - 结果：117,440,512 个指数、306,021,471 个有效 bit、458,752 个 chunk 全部计数。长于 10 bit 的码只占 0.058697%，bulk 表输出了 99.941303% 的权重，每次成功查表平均输出 3.415 个符号；长码分散在几乎所有 warp 组中。
 - 记录：`results/decoder-longcode-stats.klxgqxg2/`
+
+### H27 B 在 GPU 上重建 RoPE 缓存后的 step 0–396 短回放
+
+- 时间与机器：2026-11-15 05:13–05:32 UTC，服务器 A40 1/2（NV4，B 两卡 TP2/PP1/EP2），助手经 SSH 执行；当时 GPU 3 被本账号的 sglang 进程占用，四卡参考无法重跑
+- 模型与数据：同 H25，回放 step 0–396 的冻结 InputBatch（32 请求、13,984 个输入 token）
+- 内容与方法：只改 B 的一个变量：`pp1_long_loader.py` 在 CPU 上构建模型、把非专家参数和 buffer 搬上 GPU 之后，在目标 GPU 上用 vLLM 0.29 `RotaryEmbeddingBase._compute_cos_sin_cache` 重算 `cos_sin_cache` 并转为 BF16，与 vLLM 原生加载（在 GPU 上构建模型）得到的缓存相同。参考臂不重跑，沿用 H25 第 3 次回放中已回收的四卡常驻 BF16 参考（与旧 B attempt `a776e391…` 配对运行，同一次开机），审计的配对检查相应改为核对这一身份。回放协议配套调整一处：原来 B 以自己的选词作为下一步输入，并要求 step 395 及之前的选词等于原 H/B 历史；本次 B 与参考一样每步写入冻结的 H/B 输入，去掉这两处历史检查，B 的选词由配对审计与参考比较。上传前在本机用 vLLM 0.29 和 RTX 4060 确认：按新代码重算的缓存与直接在 GPU 上构建的缓存逐位相同，而 CPU 构建的缓存在 32,768 个位置中有 1,380 个 BF16 元素不同，含位置 459 第 82 列；改过的审计在 H25 原有 B/参考数据上的输出与原审计完全一致。
+- 超参：同 H25 的 B（4 GiB/rank GPU KV、24 GiB host-KV、cache512、采样 step 372–374、详细采集第 0–11 层）；容差同共同信息
+- 种子：vLLM seed 27415
+- 环境：同 H15
+- commit：`b8531fbb65d66439595ae09000080af606dbaf3c`（运行时仓库 HEAD；运行代码全部在交付包内）
+- 交付包 SHA256：`step373-rope-gpu-prep.mEC2N0C7` `d283896a0242d507db62058d20d576a9a0f3dcc2fdbb4f0ae9973d915bec1090`
+- 结果：B 单次运行成功（attempt `d8aa7b90b23b43d1a7647e4f19f2336c`，两个 rank 均退出 0，峰值累计 RSS 143.28 GiB），回收后与参考配对审计为 `SHORT_DIAGNOSTIC_NUMERIC_MATCH`。两臂 12,522 个预测完全一致，step 395 请求 15 第 391 个输出从 28723 变为参考的 28733；step 372–374 窗口内 attention、层激活、历史与当步 KV、KV 写入链、完整 logits 全部 0 个逐位差异。B 与参考在这段回放上的数值差异完全来自 RoPE 缓存的构建设备。修正后的完整 32×4096 回放和 17 个 host-KV 恢复位置尚未复验。
+- 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/step373-rope-gpu-prep.mEC2N0C7/LIVE_REPORT.md`
