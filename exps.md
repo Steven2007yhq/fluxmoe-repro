@@ -458,5 +458,24 @@ Steven2007yhq/fluxmoe-repro
 - 环境：同 H15
 - commit：`b8531fbb65d66439595ae09000080af606dbaf3c`（运行时仓库 HEAD；运行代码全部在交付包内）
 - 交付包 SHA256：`step373-rope-gpu-prep.mEC2N0C7` `d283896a0242d507db62058d20d576a9a0f3dcc2fdbb4f0ae9973d915bec1090`
-- 结果：B 单次运行成功（attempt `d8aa7b90b23b43d1a7647e4f19f2336c`，两个 rank 均退出 0，峰值累计 RSS 143.28 GiB），回收后与参考配对审计为 `SHORT_DIAGNOSTIC_NUMERIC_MATCH`。两臂 12,522 个预测完全一致，step 395 请求 15 第 391 个输出从 28723 变为参考的 28733；step 372–374 窗口内 attention、层激活、历史与当步 KV、KV 写入链、完整 logits 全部 0 个逐位差异。B 与参考在这段回放上的数值差异完全来自 RoPE 缓存的构建设备。修正后的完整 32×4096 回放和 17 个 host-KV 恢复位置尚未复验。
+- 结果：B 单次运行成功（attempt `d8aa7b90b23b43d1a7647e4f19f2336c`，两个 rank 均退出 0，峰值累计 RSS 143.28 GiB），回收后与参考配对审计为 `SHORT_DIAGNOSTIC_NUMERIC_MATCH`。两臂 12,522 个预测完全一致，step 395 请求 15 第 391 个输出从 28723 变为参考的 28733；step 372–374 窗口内 attention、层激活、历史与当步 KV、KV 写入链、完整 logits 全部 0 个逐位差异。B 与参考在这段回放上的数值差异完全来自 RoPE 缓存的构建设备。修正后的全长回放见 H28。
 - 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/step373-rope-gpu-prep.mEC2N0C7/LIVE_REPORT.md`
+
+### H28 RoPE 修正后的全长 32×4096 回放（H 臂完成，B 臂未完成）
+
+- 时间与机器：2026-11-15 06:25 UTC 至 2026-11-16 06:19 UTC，服务器 A40（B 用 1/2，H 用 3/4，均为 NV4 对），助手经 SSH 执行
+- 模型与数据：同 H22；回放 H/B 长跑的全部实际 InputBatch（`REPLAY_LAYOUT.jsonl`，6,207 步、132,633 个输入 token、131,072 个预测）
+- 内容与方法：在 H27 的基础上把回放从 step 0–396 延长到全长。方法臂在 GPU 上构建 RoPE 缓存，每步写入冻结的旧 H/B 输入，逐行核对原生调度与冻结布局一致；对照 H24 跨重启那次四卡常驻 BF16 长参考，它同样逐步喂旧 H/B 历史，逐位置给出 131,072 个预测。全长比短回放多出三类情形：请求在第 4096 个输出处以 length 结束、step 4097 起请求被抢占后恢复（以当时历史长度重新 prefill，vLLM 重新注册采样状态，首次 32 次加恢复 17 次）、host-KV 恢复读取；代码相应放宽输入、结束和注册核对，恢复处不采张量，17 个恢复页的换出/回填/attention 读取由连接器原件在本机用 `audit_witness` 逐位复算。H 臂与 B 臂代码相同，只换臂名、请求命名空间与 GPU 绑定；为让两臂在不同 GPU 对上并行，执行入口的 GPU 锁从每个 UID 一把改为每对 GPU 一把，选卡函数也接受 3/4 这一对。
+- 超参：同 H27（4 GiB/rank GPU KV、24 GiB host-KV、cache512、采样 step 372–374）；单次上限 7,200 秒
+- 种子：vLLM seed 27415
+- 环境：同 H15
+- commit：`a4611ab`（运行时仓库 HEAD；运行代码全部在交付包内）
+- 交付包 SHA256 与各次运行：
+  - B `rope-gpu-full-replay-prep.XKMgrQd3` `da8895c9b53771b8003e9af316b3e94a87a5f402e9b467fa51f4533022a56713`：启动 0.16 秒退出，打包时删掉了执行入口要复制的 `CONFIG_REFERENCE.json`，未占用 GPU
+  - B `rope-gpu-full-replay-prep-r2.4r0KRbPJ` `70fa17ae744403babb5b47236891c11481b4121aa042c7aff4597560e510e7d4`：运行约 39 分钟后在 step 4097（首次抢占恢复）失败，采样器观察只允许每请求注册一次
+  - H `rope-gpu-full-replay-h-prep.WOe2I0Qh` `7c0a9147c1a11c0f6ec123b76fdb0593761c943efada2ea04b59f7bbe8a7b9d5`：启动即退出，B 臂持有每 UID 一把的 GPU 锁
+  - H `rope-gpu-full-replay-h-prep-r2.D7u5iCp3` `df5642dc94b7ee8935fb4e1eea1380bd8501efaad6ec27839b81154610794a09`：跑到第 1,491 步时服务器于 11-15 07:23:50 UTC 崩溃（内核日志无 OOM、panic 或 Xid 记录，当时 B r3 正在加载），中断后回收
+  - B `rope-gpu-full-replay-prep-r3.bD4UqCtk` `d1f1c0977271df955393e43818d13c1923360a7bcb1a394a24769168000301c0`：07:09 UTC 启动，随服务器崩溃中断，原件仍在服务器上
+  - H `rope-gpu-full-replay-h-prep-r3.NyokKs7W` `0d77c47612d447c25bc90896e872f68b278015362a39a0530ba9586e74778bf3`：11-16 04:59:48–06:19:26 UTC 单独运行，成功
+- 结果：H 臂（attempt `43a8ebf12d6e4d418048d21f7bc6a523`，79.6 分钟，峰值累计 RSS 143.43 GiB）的 131,072 个 greedy 预测与四卡参考完全一致；相对旧 H/B 历史改变的 277 个预测，位置与旧 H/B 对参考的 277 处差异逐条相同。17 个 host-KV 恢复页逐位复算通过，恢复锚点与 H22 H 原件相同。H24 中 H/B 对参考的全部选词差异都来自 RoPE 缓存的构建设备。B 臂全长回放尚无完成的运行，需在 GPU 1/2 空闲后重新派生包重跑。
+- 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/rope-gpu-full-replay-h-prep-r3.NyokKs7W/LIVE_REPORT.md`；各次失败或中断的原件在对应包目录的 `recovery-B.*`
