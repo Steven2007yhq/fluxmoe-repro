@@ -482,3 +482,18 @@ Steven2007yhq/fluxmoe-repro
 - 结果：H 臂（attempt `43a8ebf12d6e4d418048d21f7bc6a523`，79.6 分钟，峰值累计 RSS 143.43 GiB）与 B 臂（attempt `2f4e10365d58490083211af2947c15e8`，56.0 分钟，峰值累计 RSS 144.06 GiB）各自的 131,072 个 greedy 预测都与四卡参考完全一致；两臂相对旧 H/B 历史各改变 277 个预测，位置与旧 H/B 对参考的 277 处差异逐条相同。两臂各自的 17 个 host-KV 恢复页逐位复算通过，恢复锚点与 H22 原件相同。H24 中 H/B 对参考的全部选词差异都来自 RoPE 缓存的构建设备。
 - 宕机：两次都发生在 B 臂推理阶段，同时另一对 GPU 上有重负载（B r3 配 H r2 推理，B r4 配 sglang），分别在推理开始后约 4 分钟和 10 分钟。B 每步要把每 rank 32 个 CPU 投影 H2D 一次，按 0.40 s/步算 TP0 持续约 18.8 GB/s、TP1 约 9.4 GB/s；H 只有第 28–31 层在 CPU，每卡约 7–9 GB/s。B 单独推理时（r2 的 27 分钟、r5 的 41 分钟）没有宕机，H r3 与 sglang 并行 64 分钟也没有。宕机前 B 的累计 RSS 稳定在约 143.7 GiB，启动前主机可用内存 372–460 GB。本账号读不到系统 journal、内核日志和 IPMI SEL，宕机原因未知。
 - 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/rope-gpu-full-replay-h-prep-r3.NyokKs7W/LIVE_REPORT.md`、`.../rope-gpu-full-replay-prep-r5.KLFCSIdg/LIVE_REPORT.md`；各次失败或中断的原件在对应包目录的 `recovery-B.*`
+
+### H29 运行时并入仓库后的 B 全长回放复验
+
+- 时间与机器：2026-11-17 08:29–09:29 UTC，服务器 A40 3/4（NV4，B 两卡 TP2/PP1/EP2），运行期间 GPU 1/2 空闲，助手经 SSH 执行
+- 模型与数据：同 H28
+- 内容与方法：此前运行的代码分两部分：服务器上 H15 的 paper-mixed candidate 树（运行时插入 `sys.path`），以及各封存包里的 32 个扁平模块。本次把两者并入仓库：`fluxmoe/`、`native/`、`tests/` 换成 candidate 树（与服务器副本逐文件一致），保留仓库原有的 `host_kv_*` 模块；32 个模块按角色放入 `fluxmoe/tp2pp1`（两卡方法运行时）、`fluxmoe/ref4`（四卡常驻参考）、`fluxmoe/replay`（冻结 InputBatch 回放与配对审计），文件名不变，模块间导入和 vLLM 配置里的模块路径改成包路径。执行入口改为从交付包里的 `fluxmoe/`、`native/` 树运行：源码快照复制这两棵树和交付根目录的配置，子进程用 `python -m` 启动。去掉三处要求 `source_id()` 等于冻结常量 `56cf07cf…` 的检查，代码身份由 git commit 和交付包 SHA256SUMS 保证。CPU 编解码库的路径可由 `FLUXMOE_CPU_CODEC_LIBRARY` 指定，驱动传入 SHORT_REUSE 中已核验的那份，与 K1、VMM 的做法相同。输入、配置和回放协议与 H28 的 B r5 相同，用全长回放检验合并后结果不变。
+- 超参：同 H28
+- 种子：vLLM seed 27415
+- 环境：同 H15
+- commit：r6 为 `b6f4cde`，r7 为 `f542289`
+- 交付包 SHA256 与各次运行：
+  - r6 `rope-gpu-full-replay-prep-r6.3g0Y8yJe` `807f01e3f22b4a09498688a4d9242b2e4382346f215d33c44be8e4d516ae80c4`：08:29:52 启动，08:31 在模型加载时失败。`paper_sources` 用 `fluxmoe/` 上一层的 `native/` 源码核对 K1 库的构建回执，而交付包和源码快照里没有 `native/`
+  - r7 `rope-gpu-full-replay-prep-r7.MSdV6o1F` `6f226e4c8ac8da43caedd1c3c1ef41a7c3693266fc86e06e6e3dbad913fce0e0`：带上 `native/` 源码并由驱动指定 CPU 编解码库，08:36:59–09:29:25 运行，成功
+- 结果：r7（attempt `6ded78f991474817a9a2c6482d3398dc`，52.4 分钟，峰值累计 RSS 143.96 GiB）的 131,072 个 greedy 预测与四卡参考 0 处差异，相对旧 H/B 历史的 277 处改变与旧差异逐条相同，17 个 host-KV 恢复页逐位复算通过。与 r5 的方法原件相比，`outputs.json` 逐字节相同，251 个采集与 KV 文件中全部采样张量和 KV 页原件逐字节相同，其余元数据文件去掉进程号和 vLLM 随机请求 ID 后缀后相同。合并进仓库的运行时可以替代封存包使用。
+- 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/rope-gpu-full-replay-prep-r7.MSdV6o1F/LIVE_REPORT.md`；r6 原件在 `.../rope-gpu-full-replay-prep-r6.3g0Y8yJe/recovery-B.c1VziqKU`

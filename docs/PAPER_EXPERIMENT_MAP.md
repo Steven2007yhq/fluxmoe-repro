@@ -9,7 +9,7 @@
 - 论文：`fluxmoe.pdf`，arXiv:2604.02715v3，2026-09-10。[论文页面](https://arxiv.org/abs/2604.02715v3)。本地 PDF SHA256 为 `1ab3be9721c1e501f7c2171af919722b5271e284089bf76b4f39f00bf89975c3`。
 - 模型：Mixtral-8x7B-Instruct-v0.1，revision `eba92302a2861cdc0098cc54bc9f17cb2c47eb61`，共 19 个 BF16 分片。目标机上已有原始分片、cache512 压缩容器和 native 产物。
 - 当前框架为 vLLM 0.29.0（论文为 0.23.0）。目标机环境：Python 3.12.16、Torch 2.13.0+cu130、CUDA 13.2。
-- **当前多 rank 运行时代码只存在于封存包中**，例如 [step373 包](../results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/step373-short-replay-prep-r2.f1Jf7uIn/package) 里的 `pp1_*.py` 和 `ref4_*.py`。主源码树 `fluxmoe/` 仍是 10/31 的单 rank 版本，其 `integrations/engine.py` 会先完整加载 GPU 权重，并拒绝多 rank。正式实验前应先把封存包代码合回主源码树。
+- 多 rank 运行时在主源码树中：`fluxmoe/tp2pp1/`（两卡 TP2/PP1/EP2 方法臂）、`fluxmoe/ref4/`（四卡常驻 BF16 参考）、`fluxmoe/replay/`（冻结 InputBatch 回放与配对审计），以及它们依赖的 paper-mixed 模块和 `native/` 源码。交付包直接打包仓库的 `fluxmoe/` 与 `native/`，用 `python -m` 运行；从仓库树运行的 B 全长回放与封存包运行的结果相同（[r7](../results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/rope-gpu-full-replay-prep-r7.MSdV6o1F/LIVE_REPORT.md)）。
 
 已审计的 Mixtral 证据：
 

@@ -138,3 +138,7 @@ GPU pager 的 `trace()` 使用真实 CUDA events，读取时间线时会执行�
 ## 四卡长负载 KV 正确性
 
 固定 ShareGPT 32×4,096，依次执行四卡 BF16 native host-KV 取证与同布局参考回放。通过条件包括同一解码块逐位一致、四 rank 完成与退出、长负载完整输出和抽样数值复核。运行、回收及离线复核命令见 [四卡长负载 KV 资格](docs/HOST_KV_LONG_QUALIFICATION.md)。
+
+## 多 rank 运行时
+
+A40 上的多 rank 运行时在 `fluxmoe/tp2pp1/`（两卡 TP2/PP1/EP2 的 FluxMoE 与 FluxMoE-H：分阶段加载、分页、host-KV 连接器和长负载驱动）、`fluxmoe/ref4/`（四卡 TP2/PP2/EP2 常驻 BF16 参考）和 `fluxmoe/replay/`（按冻结 InputBatch 回放并与参考配对审计）。在服务器上运行时，把仓库的 `fluxmoe/`、`native/` 和该次运行的配置、输入打成带 SHA256 的交付包，校验后用 `python -m fluxmoe.replay.short_replay_driver` 等入口启动；预编译的 K1、VMM 和 CPU 编解码库由驱动通过环境变量指定。各次运行的交付包与结果记录在 [exps.md](exps.md)。
