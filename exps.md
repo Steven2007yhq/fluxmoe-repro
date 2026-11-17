@@ -510,3 +510,31 @@ Steven2007yhq/fluxmoe-repro
 - 交付包 SHA256：`results/table7-wikitext2-ppl/run-r1.T2sJHGKS` `ef88b7a5c52e0f8b8d74a43c20852c39b4071fa9f1658b84e2704ea646f1a350`
 - 结果：334,660 个 token，651 个窗口，334,659 个计分 token，与论文相同。两臂困惑度都是 3.6980（3.6980485284…），差值 0.0000，334,659 个对数概率逐位相同；论文两臂为 3.6976（L40S、vLLM 0.23）。加载完成后 vLLM 统计的 torch 显存占用为 vLLM 臂 21.76 GiB/rank、FluxMoE 臂 0.76 GiB/rank。耗时：vLLM 臂加载 30.7 s、评测 201.0 s，FluxMoE 臂加载 404.9 s（含 CPU 压缩）、评测 311.7 s，仅作记录。
 - 记录：`results/table7-wikitext2-ppl/run-r1.T2sJHGKS/REPORT.md`；结果包 SHA256 `7a6b1137d4b7116e8267635c0241c5513ca5fe69651081bce1d76e4d97b8fa45`
+
+### H31 首点 32×4096 计时（两卡 TP2/PP1/EP2，H/B 两臂）
+
+- 时间与机器：2026-11-17 10:30 UTC 起，服务器 A40 3/4（NV4），助手经 SSH 执行
+- 模型与数据：同 H22
+- 内容与方法：新增关闭诊断的计时入口 `fluxmoe/tp2pp1/timing.py`，供图 5(a)、图 6(b) 的首点（\(B_{cfg}=32\)、输出 4096）使用。运行时与 H22/H28 相同（静态放置 H/B、cache512、K1 packed、host-KV 走 vLLM 原生 `OffloadingConnector` 加每 rank 私有 pinned 池），但不装诊断 Bridge、KV 见证连接器和论文信号采集，只记录每个请求的提交、首 token、末 token、完成时刻，以及每个 rank 每步根 forward 前后的 CUDA event。引擎加载后先用同样 32 条 prompt 各生成 32 token 预热（cache salt 与正式运行不同），排空后一次提交全部 32 个请求。吞吐为输出 token 总数除以提交到最后一个请求完成的时间；TTFT、TPOT 取 32 个请求的均值；纯解码步的前向时间取两 rank 中较大者再求均值；Bact 为纯解码步的平均请求数。每槽一个新引擎，严格串行，启动前要求四张 A40 都空闲；先跑 Q1-H、Q1-B 两个资格运行，核对通过后跑 5 个正式配对，配对内先后顺序按 HB、BH、HB、BH 交替（F1-H F1-B F2-B F2-H …）。
+- 资格核对：最初要求 H、B 的输出逐请求相同。r1 中两臂的调度从 step 4098 起出现差异：host-KV 恢复是异步的，恢复完成的时刻决定被抢占的请求从哪一步重新进入调度，于是两臂有 8 个步（4098–4101、4395、4615、5129、5633）调度的请求数不同；批内组成不同会改变 BF16 数值，请求 18、21、23 的输出分别从第 3,687、3,222、3,160 个 token 起不同。核对因此改为：每步记录调度的 [请求, 本步 token 数, 本步采样的输出序号]，两臂按请求对齐后找出第一个调度不同的步，在此之前采样出的所有输出 token 必须逐个相同，之后不作要求。
+- 超参：TP2、EP2（linear）、PP1、BF16、eager（无 CUDA graph）、TRITON_ATTN、MoE triton、`max_model_len=5232`、`max_num_seqs=32`、chunked prefill 开、prefix cache 关、async scheduling 关、block 16；temperature 0、`ignore_eos=True`、min_tokens = max_tokens = 4096；host-KV 每 rank 12 GiB、共 24 GiB；GPU 显存预算为 A40 可见显存的 90%（42,929,750,016 B/rank）。GPU KV 与 `max_num_batched_tokens` 随各次运行的点配置变化，见下。
+- 种子：vLLM seed 27415，`PYTHONHASHSEED=27415`
+- 环境：同 H15；预编译库与 H29 r7 相同
+- 各次运行（交付包均在 `results/timing-first-point/`，SHA256 为各目录下的 `SOURCE.tar.gz`）：
+  - r1 `run-r1.k9aV6pYF`，commit `dcb3b43`，`a20711741a56765ee30a6914939ac288e8cb814371af2c9ae0835487f6bdc4d1`：沿用 H22 的点配置，GPU KV 4 GiB/rank、`max_num_batched_tokens=128`。11-17 10:30:26–12:44:11 UTC，Q1-H、Q1-B 完成，资格核对失败（见上）。结果包 SHA256 `161b7be6ba4c15954a38fc3d1a5248861796ea58cd91ca1683386bd051947616`。
+  - r2 `run-r2.KecmJ0WI`，commit `9ae96b6`，`8588d4244282c7b967ee066e770dc0e424e3496fe17a4949b30496a70f517754`：GPU KV 改为两臂在 90% 预算内的最大共同值 7,926 MiB/rank（运行时预留仍按账本的 2 GiB），`max_num_batched_tokens=128`。已上传，未启动；改为对齐 `max_num_batched_tokens` 后作废。
+  - 显存探测 `probe-r1.0PXPHrkP`，commit `ddfd830`，`7c4cba885d323d5e99357dbcd0127f5d90b4f2dd79b5df11aa3aa8467360c555`：`max_num_batched_tokens` 改为 8192（vLLM 0.29 离线 `LLM` 在显存小于 70 GiB 的卡上的默认值；论文未写此参数）。一步 8192 个 prefill token 的激活远大于 128 时，账本里 2 GiB 的运行时预留需要实测。B 臂（KV 仍为 4 GiB），预热后用 workload 的 prompt token 拼出长度 5,231 与 2,961 的两条 prompt，各生成 1 token，使一步调度满 8,192 个 prefill token，记录这一段内各 rank 的峰值显存（torch 分配器的峰值保留量加上分配器之外的占用）。11-17 12:48:54–12:59:37 UTC 运行，两条 prompt 在同一步调度，共 8,192 个 token。峰值占用 rank 0 为 38,487,326,720 B、rank 1 为 41,029,074,944 B；扣除账本中的 dense、KV、两层复用块与压缩源后，运行时的实际占用为 rank 0 4,271,310,536 B、rank 1 4,263,654,118 B（约 3.98 GiB），其中 torch 在 dense 与 KV 之外的峰值保留量两 rank 都是 1,861,738,496 B，其余是分配器之外的 CUDA 上下文、NCCL 与库工作区等。结果包 SHA256 `6a6a19580565502afc4dcde84762be7fb4e94877f03a28e3d44e3b65da918d2f`。
+  - r3 `run-r3.xFElRFGE`，commit `ddfd830`，`46da657b39634d30f85e66c609f72f0f4727aa8ea149dbdf32e540b84941afea`：`max_num_batched_tokens=8192`。运行时预留取探测中较大的 rank 0 值，向上取整到 MiB，为 4,271,898,624 B/rank，写入两臂账本；GPU KV 取两臂四个 rank 在 90% 预算内余量的最小值，为 5,900 MiB/rank（6,186,598,400 B，可容纳 94,400 个 token），瓶颈仍是 B 的 rank 1，32 条请求跑满需要 8,305 MiB/rank。点配置与两臂策略由 `python -m fluxmoe.tp2pp1.timing_point` 按探测结果和 `probe-r1` 的点配置生成（输出与交付包逐字节相同；逻辑：runtime = max_rank(峰值 − dense − KV − 两层复用块 − 压缩源)，KV = min_{arm,rank}(预算 − dense − runtime − 两层复用块 − 压缩源)，再用 `long_policy` 重算两臂账本）；启动前在服务器上用 CPU 核对两臂策略可由服务器端 cache512 清单重建、资产哈希一致。11-17 13:01:37 UTC 启动。
+- 结果：r1 两个资格运行（GPU KV 4 GiB 使 Bact 只有约 21，`max_num_batched_tokens=128` 把 prefill 拆成多步，均不对应论文配置，只作记录）：
+
+  | | Q1-H | Q1-B |
+  | --- | --- | --- |
+  | 吞吐（token/s） | 31.38 | 52.93 |
+  | 平均 TTFT（s） | 4.56 | 2.72 |
+  | 平均 TPOT（ms） | 788.5 | 468.4 |
+  | 纯解码步前向（ms） | 668.4 | 394.8 |
+  | 纯解码步平均 Bact | 21.12 | 21.12 |
+  | 步数（纯解码） | 6,209（6,191） | 6,209（6,191） |
+  | 加载 / 预热（s） | 662.8 / 30.2 | 614.9 / 18.0 |
+
+- 记录：r1 结果在 `results/timing-first-point/run-r1.k9aV6pYF/fetch.oRw0TDld/`
