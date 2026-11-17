@@ -70,26 +70,67 @@ def timing_end(worker):
     pager = worker.model_runner.model._fluxmoe_controller.pager
     counters = {key: value - timing["counters"][key] for key, value in pager.counters.items()}
     forward_ms = [start.elapsed_time(end) for start, end in state["events"]]
-    return dict(rank=timing["rank"], forward_ms=forward_ms, pager_counters=counters,
-                torch_peak_allocated_bytes=torch.cuda.max_memory_allocated(),
-                torch_peak_reserved_bytes=torch.cuda.max_memory_reserved())
+    return dict(rank=timing["rank"], forward_ms=forward_ms, pager_counters=counters, memory=timing_memory(worker))
+
+
+def timing_reset_peak(worker):
+    import torch
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+
+
+def timing_memory(worker):
+    """设备显存：torch 分配器之外的占用（VMM、压缩源、CUDA 上下文等）加上 torch 保留量的峰值，即上次重置以来的峰值占用。"""
+    import torch
+    torch.cuda.synchronize()
+    free, total = torch.cuda.mem_get_info()
+    other = total - free - torch.cuda.memory_reserved()
+    return dict(rank=worker._timing["rank"], total_bytes=total, used_bytes=total - free, non_torch_bytes=other,
+                torch_peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+                peak_used_bytes=torch.cuda.max_memory_reserved() + other)
 
 
 def record_steps(scheduler, rows):
-    """包住调度器：每个非空步记下调度的请求数、token 数和其中的解码请求数（已有输出且本步只算 1 个 token）。"""
+    """包住调度器：每个非空步记下调度的请求数、token 数、其中的解码请求数（已有输出且本步只算 1 个 token），
+    以及逐请求的 [请求 ID, 本步 token 数, 本步采样出的输出序号]；本步不采样（prefill 未算完）时序号为 -1。"""
     original = scheduler.schedule
 
     def schedule(*args, **kwargs):
         output = original(*args, **kwargs)
         if output.total_num_scheduled_tokens:
+            scheduled = []
+            for request_id, count in output.num_scheduled_tokens.items():
+                request = scheduler.requests[request_id]
+                scheduled.append([request_id, count, -1 if request.is_prefill_chunk else request.num_output_tokens])
             decode = sum(1 for request_id, count in output.num_scheduled_tokens.items()
                          if count == 1 and scheduler.requests[request_id].num_output_tokens > 0)
             rows.append(dict(scheduled_ns=time.monotonic_ns(), requests=len(output.num_scheduled_tokens),
-                             tokens=output.total_num_scheduled_tokens, decode_requests=decode))
+                             tokens=output.total_num_scheduled_tokens, decode_requests=decode, scheduled=scheduled))
         return output
 
     scheduler.schedule = schedule
     return lambda: delattr(scheduler, "schedule")
+
+
+def qualify(first, second):
+    """资格：两次运行都生成满全部 token；两者按请求对齐的逐步调度在分歧之前完全相同，且这段内采样出的输出逐个相同。"""
+    runs = []
+    for directory in (Path(first), Path(second)):
+        requests = json.loads((directory / "requests.json").read_text())["requests"]
+        steps = json.loads((directory / "steps.json").read_text())["steps"]
+        name = {row["internal_id"]: row["external_id"].rsplit(".", 1)[1] for row in requests}
+        tokens = {name[row["internal_id"]]: row["token_ids"] for row in requests}
+        assert len(tokens) == 32 and all(len(v) == 4096 for v in tokens.values()), f"{directory} incomplete"
+        schedule = [sorted((name[i], count, sample) for i, count, sample in row["scheduled"]) for row in steps]
+        runs.append((tokens, schedule))
+    (tokens_a, schedule_a), (tokens_b, schedule_b) = runs
+    diverge = next((i for i, (a, b) in enumerate(zip(schedule_a, schedule_b)) if a != b), min(len(schedule_a), len(schedule_b)))
+    compared = [(request, sample) for row in schedule_a[:diverge] for request, _, sample in row if sample >= 0]
+    differ = [(r, k) for r, k in compared if tokens_a[r][k] != tokens_b[r][k]]
+    print(json.dumps(dict(schedule_divergence_step=diverge, steps=[len(schedule_a), len(schedule_b)],
+                          compared_tokens=len(compared), differing_tokens=len(differ),
+                          requests_differing_overall=sorted(r for r in tokens_a if tokens_a[r] != tokens_b[r]))))
+    assert not differ, f"outputs differ under identical schedules: {differ[:5]}"
 
 
 def summarize(results, steps, ranks, fenced_ns):
@@ -113,7 +154,27 @@ def summarize(results, steps, ranks, fenced_ns):
     )
 
 
-def run_engine(arm, inputs, output, run_id):
+def probe_memory(llm, core, engine, workload, run_id, output):
+    """显存探测：一步调度满 max_num_batched_tokens 个 prefill token，记录这一步前后每个 rank 的峰值占用。"""
+    from vllm import SamplingParams
+    budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
+    tokens = [t for row in workload["requests"] for t in row["prompt_token_ids"]]
+    first = min(budget, engine.vllm_config.model_config.max_model_len - 1)
+    lengths = [n for n in (first, budget - first) if n]
+    prompts = [dict(prompt_token_ids=(tokens * (n // len(tokens) + 1))[:n],
+                    cache_salt=sha256(f"{run_id}.probe.{i}".encode()).hexdigest()) for i, n in enumerate(lengths)]
+    steps = []
+    restore = record_steps(core.scheduler, steps)
+    llm.collective_rpc(timing_reset_peak)
+    llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=1, detokenize=False), use_tqdm=False)
+    while core.scheduler.has_requests():
+        engine.step()
+    memory = sorted(llm.collective_rpc(timing_memory), key=lambda row: row["rank"])
+    restore()
+    write_json(output / "probe.json", dict(prompt_lengths=lengths, steps=steps, memory=memory))
+
+
+def run_engine(arm, inputs, output, run_id, probe=False):
     from vllm import LLM, SamplingParams
     from vllm.sampling_params import RequestOutputKind
     from fluxmoe.tp2pp1 import pp1_long_driver as driver
@@ -145,6 +206,9 @@ def run_engine(arm, inputs, output, run_id):
         driver.require(all(len(row.outputs[0].token_ids) == WARMUP_TOKENS for row in warm), "warmup did not complete")
         while core.scheduler.has_requests():
             engine.step()
+        if probe:
+            probe_memory(llm, core, engine, workload, run_id, output)
+            return
         llm.collective_rpc(timing_begin)
         warmed = time.monotonic_ns()
 
@@ -184,10 +248,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--engine", action="store_true")
+    parser.add_argument("--probe", action="store_true", help="只做显存探测，不跑计时请求")
     args = parser.parse_args()
     output = args.output.resolve()
     if args.engine:
-        run_engine(args.arm, args.inputs, output, args.run_id)
+        run_engine(args.arm, args.inputs, output, args.run_id, args.probe)
         return
     from fluxmoe.tp2pp1 import pp1_long_driver as driver
 
@@ -209,7 +274,7 @@ def main():
         (output / "method" / name).mkdir(parents=True)
     write_json(output / "launch.json", dict(versions=versions, point_sha256=point_sha256, env_overrides=environment))
     argv = [sys.executable, "-B", "-m", "fluxmoe.tp2pp1.timing", "--engine", "--arm", args.arm, "--inputs", str(inputs),
-            "--checkpoint", args.checkpoint, "--output", str(output), "--run-id", args.run_id]
+            "--checkpoint", args.checkpoint, "--output", str(output), "--run-id", args.run_id, *(["--probe"] if args.probe else [])]
     code = subprocess.call(argv, env={**os.environ, **environment})
     sys.exit(code)
 

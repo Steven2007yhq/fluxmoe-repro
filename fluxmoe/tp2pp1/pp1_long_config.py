@@ -52,7 +52,7 @@ def object_sha(obj):
     return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
 
 
-def long_policy(cache, arm, gpu_kv=GPU_KV):
+def long_policy(cache, arm, gpu_kv=GPU_KV, runtime=2*GIB):
     from fluxmoe.tp2pp1.pp1_cache import cache_view, load_exact
     from fluxmoe.tp2pp1.pp1_policy import Budget, specs_from_manifest, text_key
 
@@ -62,7 +62,7 @@ def long_policy(cache, arm, gpu_kv=GPU_KV):
     ranks = {}
     for rank in range(2):
         row = prior["ranks"][str(rank)]
-        budget = replace(Budget(**row["budget_parameters"]),kv=gpu_kv)
+        budget = replace(Budget(**row["budget_parameters"]),kv=gpu_kv,runtime=runtime)
         specs = specs_from_manifest(view,rank)
         backends = {text_key(k):v for k,v in row["plan"]["backends"].items()}
         account = budget.account(specs,backends)
@@ -78,6 +78,10 @@ def point_gpu_kv():
     return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["GPU_KV"]["bytes_per_rank"]
 
 
+def point_max_batched_tokens():
+    return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["configuration"]["max_num_batched_tokens"]
+
+
 def validate_long_config(config, model_config):
     """Keep all short model/parallel guards and allow only the exact new KV scope."""
     from fluxmoe.ep2_contract import validate_config as validate_original
@@ -86,7 +90,7 @@ def validate_long_config(config, model_config):
     scheduler = config.scheduler_config
     transfer = config.kv_transfer_config
     need(model_config.max_model_len==MAX_LEN and config.use_v2_model_runner is True,"long V2 model envelope differs")
-    need(scheduler.max_num_seqs==32 and scheduler.max_num_batched_tokens==128
+    need(scheduler.max_num_seqs==32 and scheduler.max_num_batched_tokens==point_max_batched_tokens()
          and scheduler.enable_chunked_prefill is True,"long scheduler envelope differs")
     need(cache.block_size==16 and cache.kv_cache_memory_bytes==point_gpu_kv()
          and cache.kv_offloading_size==24 and cache.kv_offloading_backend=="native"
@@ -112,7 +116,8 @@ def qualified_long_cache():
     need(point["experiment"]==POINT and point["sequence"]["automatic_retries"]==0,"wrong long PP1 scope")
     arm = os.environ["FLUXMOE_PP1_LONG_ARM"]
     need(arm in ARM,"wrong long PP1 arm")
-    source,policy = long_policy(os.environ["FLUXMOE_PAPER_FULL_CACHE"],arm,point["GPU_KV"]["bytes_per_rank"])
+    source,policy = long_policy(os.environ["FLUXMOE_PAPER_FULL_CACHE"],arm,point["GPU_KV"]["bytes_per_rank"],
+                                point["rank_gpu_and_expert_budgets"][arm][0]["runtime_reserve_bytes"])
     policy_path = Path(os.environ["FLUXMOE_PAPER_PLANS"])
     need(sha(policy_path)==point["arm_policy_sha256"][arm] and read(policy_path)==policy,"long static policy differs")
     return ARM[arm],cache_view(source),policy

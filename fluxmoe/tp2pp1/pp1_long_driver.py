@@ -285,8 +285,10 @@ def engine_options(config, directory):
     from fluxmoe.ep2_validation import engine_config
     from fluxmoe.tp2pp1.pp1_long_runtime_config import method_kv_transfer_options
 
-    gpu_kv = read_json(Path(config["inputs"]) / "POINT.json")["GPU_KV"]["bytes_per_rank"]
+    point = read_json(Path(config["inputs"]) / "POINT.json")
+    gpu_kv = point["GPU_KV"]["bytes_per_rank"]
     options = engine_config(32, MAX_LEN, gpu_kv)
+    options["max_num_batched_tokens"] = point["configuration"]["max_num_batched_tokens"]
     options["compilation_config"]["pass_config"] = {"enable_sp": False}
     return dict(
         options, model=config["checkpoint"], tokenizer=config["checkpoint"],
