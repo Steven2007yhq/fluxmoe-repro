@@ -17,7 +17,7 @@ from . import codec
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "native/cpu_codec.cpp"
-LIBRARY = ROOT / "native/build/libfluxmoe_cpu_codec.so"
+LIBRARY = Path(os.environ.get("FLUXMOE_CPU_CODEC_LIBRARY", ROOT / "native/build/libfluxmoe_cpu_codec.so"))
 _CACHE = None
 
 def _hash(path):

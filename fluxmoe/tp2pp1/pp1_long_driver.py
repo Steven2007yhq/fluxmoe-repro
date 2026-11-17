@@ -271,6 +271,7 @@ def launch_environment(config, work, reuse):
         "FLUXMOE_PP1_LONG_POINT_SHA256": POINT_SHA256,
         "FLUXMOE_PAPER_PLANS": str(Path(config["inputs"]) / f"STATIC_POLICY_{arm}.json"),
         "FLUXMOE_PAPER_FULL_CACHE": reuse["cache512"]["manifest"],
+        "FLUXMOE_CPU_CODEC_LIBRARY": reuse["native"]["cpu"]["path"],
         "FLUXMOE_CUDA_LIBRARY": reuse["native"]["k1"]["path"],
         "FLUXMOE_MIXED_VMM_LIBRARY": reuse["native"]["vmm"]["path"],
         "FLUXMOE_PHASE_JOURNAL_DIR": str(method / "worker-phases"),

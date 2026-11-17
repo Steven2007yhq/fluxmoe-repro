@@ -286,6 +286,7 @@ def _source_snapshot(control):
     digests = {}
     support = [source_root / name for name in ("SHORT_RUNTIME.json", "CONFIG_B.json", "CONFIG_REFERENCE.json")]
     package = sorted(p for p in (source_root / "fluxmoe").rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    package += sorted(p for p in (source_root / "native").iterdir() if p.is_file())
     for source in [*package, *support]:
         relative = source.relative_to(source_root)
         destination = snapshot / relative
