@@ -63,6 +63,7 @@ def timing_begin(worker):
 
 def timing_end(worker):
     import torch
+    from fluxmoe.tp2pp1.host_numa import placement
     torch.cuda.synchronize()
     timing = worker._timing
     state = timing["state"]
@@ -70,7 +71,8 @@ def timing_end(worker):
     pager = worker.model_runner.model._fluxmoe_controller.pager
     counters = {key: value - timing["counters"][key] for key, value in pager.counters.items()}
     forward_ms = [start.elapsed_time(end) for start, end in state["events"]]
-    return dict(rank=timing["rank"], forward_ms=forward_ms, pager_counters=counters, memory=timing_memory(worker))
+    return dict(rank=timing["rank"], forward_ms=forward_ms, pager_counters=counters, memory=timing_memory(worker),
+                host_numa_bytes=placement())
 
 
 def timing_reset_peak(worker):
@@ -233,6 +235,7 @@ def run_engine(arm, inputs, output, run_id, probe=False):
         write_json(output / "result.json", dict(
             status="completed", arm=arm, run_id=run_id, installed=installed, drain_steps=drain_steps,
             load_seconds=(loaded - started) / 1e9, warmup_seconds=(warmed - loaded) / 1e9,
+            host_numa_bytes=[rank["host_numa_bytes"] for rank in ranks],
             request_tokens_sha256={row["external_id"].rsplit(".", 1)[1]: sha256(json.dumps(row["token_ids"]).encode()).hexdigest()
                                    for row in results["requests"]},
             **summary))

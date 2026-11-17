@@ -82,6 +82,10 @@ def point_max_batched_tokens():
     return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["configuration"]["max_num_batched_tokens"]
 
 
+def point_host_memory_node(rank):
+    return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["configuration"]["host_memory_nodes"][rank]
+
+
 def validate_long_config(config, model_config):
     """Keep all short model/parallel guards and allow only the exact new KV scope."""
     from fluxmoe.ep2_contract import validate_config as validate_original

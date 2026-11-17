@@ -4,7 +4,8 @@ import hashlib,json,os,time
 from pathlib import Path
 from fluxmoe.tp2pp1.pp1_contract import *
 from fluxmoe.integrations.tp2ep2 import EP2PagedAdapter,checkpoint_guard,rank_runners,verify_source,inspect_ep2_runner
-from fluxmoe.tp2pp1.pp1_long_config import qualified_long_cache
+from fluxmoe.tp2pp1.pp1_long_config import point_host_memory_node,qualified_long_cache
+from fluxmoe.tp2pp1.host_numa import bind
 from fluxmoe.tp2pp1.pp1_long_runtime_config import validate_long_method_config
 _REGISTERED=False
 
@@ -34,6 +35,7 @@ def register_pp1_long_cached_loader():
    from fluxmoe.ep2_oracle import expected_hashes
    validate_long_method_config(vllm_config,model_config);contract=verify_source();identity=checkpoint_guard(model_config.model)
    tp,ep=get_tp_group(),get_ep_group();rank=tp.rank_in_group
+   bind(point_host_memory_node(rank))  # 专家 pinned 源与 host-KV 池都在此后分配
    local=validate_groups(rank,ep.rank_in_group,tp.ranks,ep.ranks,get_pp_group().world_size,get_dp_group().world_size)
    require(os.environ.get('VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY')=='1','disable automatic pinning of whole CPU model')
    require(os.environ.get('NCCL_CUMEM_ENABLE')=='0'and os.environ.get('CUDA_MODULE_LOADING')=='EAGER','frozen job-scoped NCCL/module compatibility settings required')

@@ -1,6 +1,7 @@
 """按 B 臂显存探测生成首点正式运行的点配置：实测运行时占用写入账本，KV 取两臂在 90% 预算内的最大共同值。
 
-用法：python -m fluxmoe.tp2pp1.timing_point PROBE_JSON BASE_INPUTS CACHE_MANIFEST OUT_DIR
+用法：python -m fluxmoe.tp2pp1.timing_point PROBE_JSON BASE_INPUTS CACHE_MANIFEST OUT_DIR HOST_MEMORY_NODES
+HOST_MEMORY_NODES 为各 rank 主机内存绑定的 NUMA 节点，按 rank 顺序以逗号分隔，如 7,4。
 """
 import hashlib
 import json
@@ -11,6 +12,7 @@ from fluxmoe.ep2_contract import kv_geometry
 from fluxmoe.tp2pp1.pp1_long_config import MAX_LEN, long_policy
 
 probe, base, cache, out = (Path(a) for a in sys.argv[1:5])
+nodes = [int(n) for n in sys.argv[5].split(",")]
 memory = json.loads(probe.read_text())["memory"]
 point = json.loads((base / "POINT.json").read_text())
 page = 2**20
@@ -39,5 +41,6 @@ for arm in "HB":
 point["GPU_KV"] = dict(point["GPU_KV"], bytes_per_rank=kv, **kv_geometry(MAX_LEN, kv))
 point["GPU_KV"]["derivation"] = ("B 臂探测（max_num_batched_tokens=8192，一步满额 prefill）实测各 rank 峰值显存，"
                                  "扣除账本中的 dense、KV、两层复用块与压缩源后取较大者为运行时预留；KV 取两臂各 rank 在 90% 预算内余量的最小值")
+point["configuration"]["host_memory_nodes"] = nodes
 point["status"] = "FORMAL_FIRST_POINT_MAX_BATCHED_8192_GPU_KV_MAX_COMMON"
 (out / "POINT.json").write_text(json.dumps(point, indent=2, allow_nan=False, ensure_ascii=False) + "\n")
