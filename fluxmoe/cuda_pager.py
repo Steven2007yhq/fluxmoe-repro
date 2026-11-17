@@ -8,6 +8,7 @@ The API is an inference-only, sequential-layer protocol, without CUDA graphs.
 from __future__ import annotations
 
 import math
+import contextlib
 from typing import Any, Iterable
 
 from .codec import compress_bf16
@@ -42,7 +43,18 @@ class CudaMoEPager:
 
     def __init__(self, w13: list[Any], w2: list[Any], *, cpu_fraction: float = 0.125,
                  cpu_keys: Iterable[TensorKey] | None = None, device: int = 0,
-                 prefetch: bool = True, max_trace_events: int = 10000):
+                 prefetch: bool = True, max_trace_events: int = 10000,
+                 preparation_backend: str = "python", decoder: str = "packed", phase_recorder=None, global_layers=None, cpu_budget_bytes=None):
+        if preparation_backend not in {"python", "native"}:
+            raise ValueError("preparation_backend must be python or native")
+        if decoder != "packed":
+            raise ValueError("engine pager currently fixes the confirmed packed decoder")
+        self.preparation_backend, self.decoder = preparation_backend, decoder
+        import time
+        setup_started = time.perf_counter()
+        prepare_seconds = 0.0
+        self.initialization_phases = dict(cpu_encode_seconds=0.0,native_source_prepare_upload_seconds=0.0,
+            pinned_copy_seconds=0.0,vmm_arena_view_stream_setup_seconds=0.0)
         torch = _torch()
         if isinstance(device, bool) or not isinstance(device, int) or device < 0:
             raise ValueError("device must be a nonnegative integer")
@@ -69,8 +81,20 @@ class CudaMoEPager:
             raise ValueError("all layers must have matching homogeneous expert shapes")
         self.device, self.layers, self.experts = device, len(w13), e
         self.hidden, self.intermediate = h, i
+        layer_ids=list(range(self.layers)) if global_layers is None else list(global_layers)
+        if len(layer_ids)!=self.layers or len(set(layer_ids))!=self.layers or any(type(x)is not int or x<0 for x in layer_ids):
+            raise ValueError('invalid local/global layer mapping for preparation tracing')
+        def setup_span(stage,layer=None,**tags):
+            if layer is not None:tags.update(pager_local_layer=layer,global_layer=layer_ids[layer])
+            return phase_recorder.span(stage,**tags) if phase_recorder is not None else contextlib.nullcontext()
+
         self.prefetch_enabled = prefetch
         self.max_trace_events = max_trace_events
+        import os
+        self._materialization_diagnostic = os.environ.get('FLUXMOE_MATERIALIZATION_TRACE') == '1'
+        if self._materialization_diagnostic and max_trace_events == 0:
+            raise ValueError('materialization diagnostic requires a nonzero trace budget; forbidden in formal timing')
+        self._issued = {}
         self._torch = torch
         self._closed = False
         self._closing = False
@@ -93,7 +117,9 @@ class CudaMoEPager:
                           "war_waits": 0, "iterations": 0, "trace_events_dropped": 0}
         self._raw_sizes = {"gate_up": w13[0][0].numel() * 2, "down": w2[0][0].numel() * 2}
         total_raw = self.layers * e * sum(self._raw_sizes.values())
-        self.cpu_budget_bytes = math.floor(cpu_fraction * total_raw)
+        if cpu_budget_bytes is not None and (type(cpu_budget_bytes)is not int or not 0<=cpu_budget_bytes<=total_raw):
+            raise ValueError('exact CPU byte budget must be an integer within rank-local expert volume')
+        self.cpu_budget_bytes = math.floor(cpu_fraction * total_raw) if cpu_budget_bytes is None else cpu_budget_bytes
         keys = {TensorKey(layer, expert, projection)
                 for layer in range(self.layers) for expert in range(e) for projection in ("gate_up", "down")}
         selected: set[TensorKey] = set()
@@ -119,24 +145,53 @@ class CudaMoEPager:
         try:
             with torch.cuda.device(device):
                 for projection, weights in (("gate_up", w13), ("down", w2)):
-                    arena = CudaPagedArena(self.layers, weights[0].numel() * 2, device)
+                    point=time.perf_counter()
+                    with setup_span("VMM_allocate_map",projection=projection):
+                        arena = CudaPagedArena(self.layers, weights[0].numel() * 2, device)
                     self._arenas[projection] = arena
                     self._views[projection] = [arena.tensor(layer, tuple(weights[layer].shape), torch.bfloat16)
                                                for layer in range(self.layers)]
                     for backend in ("compressed", "cpu"):
                         self._streams[projection, backend] = torch.cuda.Stream(device=device)
+                    self.initialization_phases['vmm_arena_view_stream_setup_seconds']+=time.perf_counter()-point
                     for layer, weight in enumerate(weights):
                         for expert in range(e):
                             key = TensorKey(layer, expert, projection)
                             if key in selected:
-                                self._host[key] = weight[expert].clone().pin_memory()
+                                point=time.perf_counter()
+                                with setup_span("CPU_clone_and_pin_memory",layer,expert=expert,projection=projection):
+                                    self._host[key] = weight[expert].clone().pin_memory()
+                                self.initialization_phases['pinned_copy_seconds']+=time.perf_counter()-point
                             else:
                                 raw = weight[expert].view(torch.uint8).numpy().tobytes()
-                                self._sources[key] = CudaCompressedTensor(compress_bf16(raw), device=device)
+                                prepare_started = time.perf_counter()
+                                if preparation_backend == "native":
+                                    from .fast_codec import compress
+                                    with setup_span("native_CPU_Huffman_encode",layer,expert=expert,projection=projection):
+                                        encoded = compress(raw)
+                                else:
+                                    with setup_span("Python_CPU_Huffman_encode",layer,expert=expert,projection=projection):
+                                        encoded = compress_bf16(raw)
+                                self.initialization_phases['cpu_encode_seconds']+=time.perf_counter()-prepare_started
+                                source_started=time.perf_counter()
+                                self._sources[key] = CudaCompressedTensor(encoded, device=device,
+                                    preparation_backend=preparation_backend, decoder=decoder,phase_recorder=phase_recorder,
+                                    phase_tags=dict(pager_local_layer=layer,global_layer=layer_ids[layer],expert=expert,projection=projection))
+                                self.initialization_phases['native_source_prepare_upload_seconds']+=time.perf_counter()-source_started
+                                for name,value in self._sources[key].initialization_profile.items():
+                                    if name.endswith('_seconds'):
+                                        label='source_'+name
+                                        self.initialization_phases[label]=self.initialization_phases.get(label,0.0)+value
+                                prepare_seconds += time.perf_counter() - prepare_started
+                                del raw, encoded
+                if self._materialization_diagnostic:
+                    self._streams['diagnostic','issue'] = torch.cuda.Stream(device=device,priority=0)
                 self._anchor = torch.cuda.Event(enable_timing=True)
                 self._anchor.record(torch.cuda.current_stream(device))
                 for stream in self._streams.values():
                     stream.wait_event(self._anchor)
+                self.setup_seconds = time.perf_counter() - setup_started
+                self.prepare_upload_seconds = prepare_seconds
         except BaseException:
             try:
                 self.close()
@@ -183,6 +238,7 @@ class CudaMoEPager:
         self._next_layer = 0
         self._acquired = None
         self._ready = {}
+        self._issued = {}
         self._slot_owner = [None, None]
         if self.prefetch_enabled:
             for layer in range(min(2, self.layers)):
@@ -211,6 +267,13 @@ class CudaMoEPager:
         self._slot_owner[slot] = layer
         ready = []
         torch = self._torch
+        import time
+        issued = None
+        if self._materialization_diagnostic:
+            issued = torch.cuda.Event(enable_timing=True)
+            issued.record(self._streams['diagnostic','issue'])
+            self._issued[layer] = issued
+        host_issue_ns = time.perf_counter_ns()
         with torch.cuda.device(self.device):
             for projection in ("gate_up", "down"):
                 for backend in ("compressed", "cpu"):
@@ -220,12 +283,21 @@ class CudaMoEPager:
                         continue
                     stream = self._streams[projection, backend]
                     previous = self._last_read[slot]
+                    war_begin = None
+                    if issued is not None:
+                        stream.wait_event(issued)
+                        if previous is not None:
+                            war_begin = torch.cuda.Event(enable_timing=True)
+                            war_begin.record(stream)
                     if previous is not None:
                         stream.wait_event(previous)
                         self._counters["war_waits"] += 1
                     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                     with torch.cuda.stream(stream):
                         start.record(stream)
+                        if war_begin is not None:
+                            self._record({'kind':'war_wait','backend':backend,'projection':projection,
+                                'layer':layer,'iteration':self._iteration,'start_event':war_begin,'end_event':start})
                         for key in keys:
                             destination = self._views[projection][layer][key.expert]
                             if backend == "cpu":
@@ -237,6 +309,11 @@ class CudaMoEPager:
                                 self._counters["decode_launches"] += 1
                         end.record(stream)
                     ready.append(end)
+                    if issued is not None:
+                        self._record({'kind':'materialization_e2e','backend':backend,'projection':projection,
+                            'layer':layer,'iteration':self._iteration,'host_issue_monotonic_ns':host_issue_ns,
+                            'scope':'diagnostic issue marker before WAR to actual load completion; extra diagnostic event dependency',
+                            'start_event':issued,'end_event':end})
                     self._record({"kind": "load", "backend": backend, "projection": projection,
                                           "layer": layer, "slot": slot, "iteration": self._iteration,
                                           "stream": int(stream.cuda_stream), "raw_bytes": len(keys) * self._raw_sizes[projection],
@@ -253,11 +330,21 @@ class CudaMoEPager:
         self._consumer_streams[int(stream.cuda_stream)] = stream
         if layer not in self._ready:
             self.prefetch(layer)
+        reached = None
+        if self._materialization_diagnostic:
+            reached = self._torch.cuda.Event(enable_timing=True)
+            reached.record(stream)
         for event in self._ready[layer]:
             stream.wait_event(event)
             self._counters["raw_waits"] += 1
         start = self._torch.cuda.Event(enable_timing=True)
         start.record(stream)
+        if reached is not None:
+            self._record({'kind':'exposed_stall','layer':layer,'iteration':self._iteration,
+                          'start_event':reached,'end_event':start})
+            self._record({'kind':'stall_free_window','layer':layer,'iteration':self._iteration,
+                          'scope':'signed issue-to-demand interval; negative value is preserved and flagged',
+                          'start_event':self._issued[layer],'end_event':reached})
         self._acquired = (layer, stream, start)
         return self.layer_tensors(layer)
 
@@ -310,7 +397,13 @@ class CudaMoEPager:
         return errors
 
     def memory(self) -> dict[str, Any]:
-        return {"vmm_physical_bytes": sum(arena.physical_bytes for arena in self._arenas.values()),
+        return {"preparation_backend": self.preparation_backend, "decoder": self.decoder,
+                "setup_seconds": self.setup_seconds, "prepare_upload_seconds": self.prepare_upload_seconds,
+                "initialization_phases_excluded":dict(self.initialization_phases),
+                "initialization_note":"source totals overlap component fields; native allocation/upload is combined, not isolated H2D",
+                "materialization_diagnostic":self._materialization_diagnostic,
+                "stream_priorities": {str(key): stream.priority for key, stream in self._streams.items()},
+                "vmm_physical_bytes": sum(arena.physical_bytes for arena in self._arenas.values()),
                 "vmm_logical_weight_bytes": sum(arena.logical_bytes for arena in self._arenas.values()),
                 "vmm_granularity_bytes": {name: arena.granularity for name, arena in self._arenas.items()},
                 "compressed_device_source_bytes": sum(source.device_bytes for source in self._sources.values()),

@@ -1,0 +1,11 @@
+def _collect(self) -> None:
+    if not self._retired:
+        return
+    active = {(reader.key, reader.generation) for reader in self._readers.values()}
+    waiting = []
+    for retired in self._retired:
+        if (retired.key, retired.generation) in active:
+            waiting.append(retired)
+        else:
+            self._ready.append(retired)
+    self._retired = waiting

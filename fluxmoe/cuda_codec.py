@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import contextlib
 import glob
 import hashlib
 import json
@@ -137,21 +138,26 @@ def _find_cudart(nvcc: Path) -> Path:
 
 
 def build_cuda_library(nvcc: str | None = None, output_dir: str | Path | None = None,
-                       architecture: str | None = None) -> Path:
+                       architecture: str | None = None, *, packed_global_fallback: bool = False) -> Path:
     """Build the decoder and save exact command/stdout/stderr in build.log."""
+    if type(packed_global_fallback) is not bool:
+        raise ValueError("packed_global_fallback must be boolean")
     compiler = _find_nvcc(nvcc)
     runtime = _find_cudart(compiler)
     directory = Path(output_dir) if output_dir is not None else _DEFAULT_LIBRARY.parent
     directory = directory.expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
     library = directory / "libfluxmoe_huffman.so"
+    if any(path.exists() for path in (library, library.with_suffix(".json"), directory / "build.log")):
+        raise CudaCodecError("Use a fresh CUDA build directory; existing artifacts/logs are retained.")
     source = _ROOT / "native" / "huffman_decode.cu"
     if not source.is_file():
         raise CudaCodecError(f"CUDA source missing: {source}")
     source_hash = _sha256(source)
     arch = architecture or os.environ.get("FLUXMOE_CUDA_ARCH", "native")
     command = [str(compiler), "-std=c++17", "-O3", "-shared", "-Xcompiler=-fPIC",
-               "--cudart=none", f"-arch={arch}", "-L", str(runtime.parent),
+               "--cudart=none", f"-arch={arch}", "-Xptxas=-v",
+               f"-DFLUXMOE_PACKED_GLOBAL_FALLBACK={int(packed_global_fallback)}", "-L", str(runtime.parent),
                str(source), "-Xlinker", str(runtime), "-Xlinker", "-rpath", "-Xlinker",
                str(runtime.parent), "-o", str(library)]
     log = directory / "build.log"
@@ -175,6 +181,7 @@ def build_cuda_library(nvcc: str | None = None, output_dir: str | Path | None = 
                 "artifact_sha256": _sha256(library),
                 "nvcc": str(compiler), "cudart": str(runtime),
                 "architecture": arch, "command": command, "build_log": str(log),
+                "packed_global_fallback": packed_global_fallback, "packed_block_threads": 128,
                 "compiled_at_unix": start, "nvcc_version": version.stdout.strip(),
                 "python": sys.executable}
     library.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
@@ -189,11 +196,15 @@ def _load_library() -> ctypes.CDLL:
             raise CudaCodecError(f"FLUXMOE_CUDA_LIBRARY not found: {path}")
         path = build_cuda_library()
     metadata, artifact_hash = _validate_library_provenance(
-        path, required=path.resolve() == _DEFAULT_LIBRARY.resolve())
+        path, required=True)
+    if type(metadata.get("packed_global_fallback")) is not bool or metadata.get("packed_block_threads") != 128:
+        raise CudaCodecError("Decoder lacks explicit K0/K1 build configuration")
     key = str(path)
     if key in _LIBRARIES:
         if _LIBRARY_HASHES[key] != artifact_hash:
             raise CudaCodecError(f"CUDA decoder {path} changed after loading; start a new Python process.")
+        if _LIBRARIES[key].fluxmoe_cuda_packed_global_fallback() != int(metadata["packed_global_fallback"]):
+            raise CudaCodecError("Loaded decoder build switch differs from metadata")
         return _LIBRARIES[key]
     try:
         # Explicit matching runtime load also yields a clear missing-path error.
@@ -204,6 +215,13 @@ def _load_library() -> ctypes.CDLL:
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise CudaCodecError(f"Cannot load CUDA decoder {path}: {exc}. Rebuild with matching FLUXMOE_NVCC/FLUXMOE_CUDART.") from exc
     try:
+        library.fluxmoe_cuda_packed_global_fallback.argtypes = []
+        library.fluxmoe_cuda_packed_global_fallback.restype = ctypes.c_int
+        if library.fluxmoe_cuda_packed_global_fallback() != int(metadata["packed_global_fallback"]):
+            raise CudaCodecError("Loaded decoder build switch differs from metadata")
+        library.fluxmoe_cuda_packed_attributes.argtypes = [ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
+        library.fluxmoe_cuda_packed_attributes.restype = ctypes.c_int
         for name in ("fluxmoe_cuda_device_info", "fluxmoe_cuda_decode", "fluxmoe_cuda_source_create",
                      "fluxmoe_cuda_source_decode", "fluxmoe_cuda_source_check", "fluxmoe_cuda_source_destroy",
                      "fluxmoe_cuda_source_set_decoder"):
@@ -354,6 +372,16 @@ def _native_call(function, *arguments) -> None:
         raise CudaCodecError(error.value.decode(errors="replace") or f"CUDA operation failed: {status}")
 
 
+def packed_build_info() -> dict:
+    """Query the actually loaded K0/K1 kernel; this initializes the CUDA runtime."""
+    library = _load_library()
+    shared, registers, maximum = ctypes.c_size_t(), ctypes.c_int(), ctypes.c_int()
+    _native_call(library.fluxmoe_cuda_packed_attributes, ctypes.byref(shared), ctypes.byref(registers), ctypes.byref(maximum))
+    return {"global_fallback": bool(library.fluxmoe_cuda_packed_global_fallback()),
+            "block_threads": 128, "max_threads_per_block": maximum.value,
+            "static_shared_bytes": shared.value, "registers_per_thread": registers.value}
+
+
 def _pointer_integer(name: str, value: int, *, allow_zero: bool = False) -> int:
     minimum = 0 if allow_zero else 1
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= ctypes.c_size_t(-1).value:
@@ -394,7 +422,7 @@ class CudaCompressedTensor:
     """
 
     def __init__(self, encoded: bytes, device: int = 0, chunk_size: int = 256,
-                 preparation_backend: str = "python", decoder: str = "packed"):
+                 preparation_backend: str = "python", decoder: str = "packed", phase_recorder=None, phase_tags=None):
         if decoder not in {"tree","lookup","tiled","bulk","buffered","vectorized","packed"}:
             raise ValueError("decoder must be tree, lookup, tiled, bulk, buffered, vectorized or packed")
         if isinstance(device, bool) or not isinstance(device, int) or not 0 <= device < 2**31:
@@ -411,15 +439,23 @@ class CudaCompressedTensor:
         self.decoder = decoder
         self.chunk_size = chunk_size
         started = time.perf_counter()
+        self.initialization_profile = {}
         encoded = bytes(encoded)
         self.container_sha256 = hashlib.sha256(encoded).hexdigest()
-        if preparation_backend == "python":
-            prepared = _prepare(encoded, chunk_size)
-        elif preparation_backend == "native":
-            from .fast_codec import prepare
-            prepared = prepare(encoded, chunk_size)
-        else:
-            raise ValueError("preparation_backend must be python or native")
+        self.initialization_profile['container_hash_seconds'] = time.perf_counter()-started
+        index_started = time.perf_counter()
+        def setup_span(stage):
+            return (phase_recorder.span('source_'+stage,**(phase_tags or {}))
+                    if phase_recorder is not None else contextlib.nullcontext())
+        with setup_span('CPU_validation_index'):
+            if preparation_backend == "python":
+                prepared = _prepare(encoded, chunk_size)
+            elif preparation_backend == "native":
+                from .fast_codec import prepare
+                prepared = prepare(encoded, chunk_size)
+            else:
+                raise ValueError("preparation_backend must be python or native")
+        self.initialization_profile['CPU_validation_index_seconds'] = time.perf_counter()-index_started
         self.preparation_backend = preparation_backend
         self.count = prepared["count"]
         self.output_bytes = 2 * self.count
@@ -428,23 +464,35 @@ class CudaCompressedTensor:
         self.decode_submissions = 0
         self.preparation_ms = (time.perf_counter() - started) * 1000
         if self.count == 0:
+            self.initialization_profile['total_seconds'] = time.perf_counter()-started
             return
-        self._library = _load_library()
-        sm = (ctypes.c_uint8 * self.count).from_buffer_copy(prepared["sign_mantissa"])
-        stream = (ctypes.c_uint8 * len(prepared["stream"])).from_buffer_copy(prepared["stream"])
-        offsets = (ctypes.c_uint64 * len(prepared["offsets"]))(*prepared["offsets"])
-        nodes = len(prepared["symbols"])
-        left = (ctypes.c_int32 * nodes)(*prepared["left"])
-        right = (ctypes.c_int32 * nodes)(*prepared["right"])
-        symbols = (ctypes.c_int32 * nodes)(*prepared["symbols"])
-        allocated = ctypes.c_size_t()
-        _native_call(self._library.fluxmoe_cuda_source_create, device, sm, stream,
-                     self.count, prepared["bit_count"], offsets, len(offsets) - 1,
-                     chunk_size, left, right, symbols, nodes,
-                     ctypes.byref(self._handle), ctypes.byref(allocated))
+        binding_started = time.perf_counter()
+        with setup_span('library_binding_host_pack'):
+            self._library = _load_library()
+            sm = (ctypes.c_uint8 * self.count).from_buffer_copy(prepared["sign_mantissa"])
+            stream = (ctypes.c_uint8 * len(prepared["stream"])).from_buffer_copy(prepared["stream"])
+            offsets = (ctypes.c_uint64 * len(prepared["offsets"]))(*prepared["offsets"])
+            nodes = len(prepared["symbols"])
+            left = (ctypes.c_int32 * nodes)(*prepared["left"])
+            right = (ctypes.c_int32 * nodes)(*prepared["right"])
+            symbols = (ctypes.c_int32 * nodes)(*prepared["symbols"])
+            allocated = ctypes.c_size_t()
+        self.initialization_profile['library_binding_host_pack_seconds'] = time.perf_counter()-binding_started
+        native_started = time.perf_counter()
+        with setup_span('native_allocate_upload_setup'):
+            _native_call(self._library.fluxmoe_cuda_source_create, device, sm, stream,
+                         self.count, prepared["bit_count"], offsets, len(offsets) - 1,
+                         chunk_size, left, right, symbols, nodes,
+                         ctypes.byref(self._handle), ctypes.byref(allocated))
+        self.initialization_profile['native_allocate_upload_setup_seconds'] = time.perf_counter()-native_started
+        self.initialization_profile['native_scope'] = 'host native create: allocation + compressed H2D + tables/setup; NOT isolated H2D bandwidth'
         self.device_bytes = allocated.value
-        _native_call(self._library.fluxmoe_cuda_source_set_decoder,
-                     self._handle, {"tree":0,"lookup":1,"tiled":2,"bulk":3,"buffered":4,"vectorized":5,"packed":6}[decoder])
+        select_started = time.perf_counter()
+        with setup_span('decoder_select'):
+            _native_call(self._library.fluxmoe_cuda_source_set_decoder,
+                         self._handle, {"tree":0,"lookup":1,"tiled":2,"bulk":3,"buffered":4,"vectorized":5,"packed":6}[decoder])
+        self.initialization_profile['decoder_select_seconds'] = time.perf_counter()-select_started
+        self.initialization_profile['total_seconds'] = time.perf_counter()-started
         self.preparation_ms = (time.perf_counter() - started) * 1000
 
     @property
@@ -515,12 +563,14 @@ def main() -> int:
     build_parser.add_argument("--nvcc")
     build_parser.add_argument("--output-dir")
     build_parser.add_argument("--architecture")
+    build_parser.add_argument("--packed-global-fallback", action="store_true")
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("--elements", type=int, default=65536)
     args = parser.parse_args()
     try:
         if args.command == "build":
-            result = build_cuda_library(args.nvcc, args.output_dir, args.architecture)
+            result = build_cuda_library(args.nvcc, args.output_dir, args.architecture,
+                                        packed_global_fallback=args.packed_global_fallback)
             print(json.dumps({"library": str(result), "build_log": str(result.parent / "build.log")}, indent=2))
         else:
             if not 1 <= args.elements <= 2 * 1024 * 1024:

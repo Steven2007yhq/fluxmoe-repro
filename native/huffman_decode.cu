@@ -15,6 +15,10 @@
 #include <vector>
 
 namespace {
+#ifndef FLUXMOE_PACKED_GLOBAL_FALLBACK
+#define FLUXMOE_PACKED_GLOBAL_FALLBACK 0
+#endif
+static_assert(FLUXMOE_PACKED_GLOBAL_FALLBACK == 0 || FLUXMOE_PACKED_GLOBAL_FALLBACK == 1);
 constexpr unsigned BLOCK_THREADS = 128;
 constexpr unsigned WARP_THREADS = 32;
 constexpr unsigned BLOCK_WARPS = BLOCK_THREADS / WARP_THREADS;
@@ -128,7 +132,8 @@ __device__ __forceinline__ unsigned next_exponent(
 // Lookup-only ablation keeps the original strided IO; tiled=true additionally
 // transposes each warp's 32x32 output tile through padded shared memory. The
 // stores then cover consecutive BF16 words instead of 512-byte lane strides.
-template <bool Tiled, bool Bulk = false, bool Buffered = false, bool VectorIO = false>
+template <bool Tiled, bool Bulk = false, bool Buffered = false, bool VectorIO = false,
+          bool GlobalFallback = false>
 __global__ __launch_bounds__(BLOCK_THREADS) void decode_prefix_chunks(
     const uint8_t* sign_mantissa, const uint8_t* bytes, uint64_t count,
     uint64_t bit_count, const uint64_t* offsets, uint64_t chunks,
@@ -138,12 +143,14 @@ __global__ __launch_bounds__(BLOCK_THREADS) void decode_prefix_chunks(
     static_assert(!Bulk || Tiled);
     static_assert(!Buffered || Bulk);
     static_assert(!VectorIO || Bulk);
-    __shared__ uint32_t table[LOOK_SIZE];
+    static_assert(!GlobalFallback || (Tiled && Bulk && VectorIO && !Buffered));
+    __shared__ uint32_t table[GlobalFallback ? 1 : LOOK_SIZE];
     __shared__ uint64_t bulk_table[Bulk ? LOOK_SIZE : 1];
     // 34 uint16 elements = 17 banks per row; packed uint32 accesses are aligned.
     // Retain the previous 33-column layout in the old ablations.
     __shared__ __align__(4) uint16_t tile[Tiled ? BLOCK_WARPS : 1][32][Tiled ? (VectorIO ? 34 : 33) : 1];
-    for (unsigned i = threadIdx.x; i < LOOK_SIZE; i += blockDim.x) table[i] = global_table[i];
+    if constexpr (!GlobalFallback)
+        for (unsigned i = threadIdx.x; i < LOOK_SIZE; i += blockDim.x) table[i] = global_table[i];
     if constexpr (Bulk) for (unsigned i = threadIdx.x; i < LOOK_SIZE; i += blockDim.x) bulk_table[i] = global_bulk[i];
     __syncthreads();
     const uint64_t chunk = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -212,7 +219,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void decode_prefix_chunks(
                         const uint64_t entry = bulk_table[prefix];
                         pending = static_cast<uint32_t>(entry); widths = entry >> 32;
                         if (!widths) {
-                            const unsigned e = next_exponent(bytes,cursor,end,table,left,right,symbols,nodes,valid);
+                            const unsigned e = next_exponent(bytes,cursor,end,
+                                GlobalFallback ? global_table : table,left,right,symbols,nodes,valid);
                             if (valid) {
                                 const uint8_t sm = tile[warp][lane][i];
                                 tile[warp][lane][i] = ((sm & 128u) << 8) | (e << 7) | (sm & 127u);
@@ -437,6 +445,24 @@ CompressedSource& source_from(void* handle) {
 }
 }  // namespace
 
+extern "C" int fluxmoe_cuda_packed_global_fallback() noexcept {
+    return FLUXMOE_PACKED_GLOBAL_FALLBACK;
+}
+
+extern "C" int fluxmoe_cuda_packed_attributes(size_t* shared, int* registers,
+    int* max_threads, char* error, size_t error_size) {
+    return guarded_source(error, error_size, [&] {
+        if (!shared || !registers || !max_threads) throw std::invalid_argument("null packed attribute output");
+        cudaFuncAttributes attributes{};
+        require_cuda(cudaFuncGetAttributes(&attributes,
+            decode_prefix_chunks<true,true,false,true,(FLUXMOE_PACKED_GLOBAL_FALLBACK != 0)>),
+            "query packed kernel attributes");
+        *shared = attributes.sharedSizeBytes;
+        *registers = attributes.numRegs;
+        *max_threads = attributes.maxThreadsPerBlock;
+    });
+}
+
 extern "C" int fluxmoe_cuda_source_create(
     int device, const uint8_t* host_sm, const uint8_t* host_stream,
     uint64_t count, uint64_t bit_count, const uint64_t* host_offsets,
@@ -576,7 +602,7 @@ extern "C" int fluxmoe_cuda_source_decode(
                 source.offsets, source.chunks, source.chunk_size, source.left, source.right, source.symbols,
                 source.nodes, source.lookup, source.bulk_lookup, reinterpret_cast<uint16_t*>(destination), source.failed);
         } else {
-            decode_prefix_chunks<true,true,false,true><<<grid, BLOCK_THREADS, 0, stream>>>(source.sm, source.stream, source.count, source.bit_count,
+            decode_prefix_chunks<true,true,false,true,(FLUXMOE_PACKED_GLOBAL_FALLBACK != 0)><<<grid, BLOCK_THREADS, 0, stream>>>(source.sm, source.stream, source.count, source.bit_count,
                 source.offsets, source.chunks, source.chunk_size, source.left, source.right, source.symbols,
                 source.nodes, source.lookup, source.bulk_lookup, reinterpret_cast<uint16_t*>(destination), source.failed);
         }

@@ -1,0 +1,13 @@
+{
+  "planner_sha256": "66a037b316a9ddd33c3b20d4b1f73bcc2830957cbd3c9c8e5293574270ff55a2",
+  "methods": {
+    "A": "e451ebfc58800a64825014f0043874ff9b502476add15c90fd0740dd267bacb5",
+    "B": "4fd98841df77a9b9ea6c465b89ee9f32e7c4adf8c7cc62fe5d176a7872b2665b"
+  },
+  "probe_readers": 128,
+  "probe_expected": {
+    "A": 8128,
+    "B": 0
+  },
+  "formal_performance_allowed": false
+}

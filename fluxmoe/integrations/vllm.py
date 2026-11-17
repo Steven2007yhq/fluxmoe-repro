@@ -129,7 +129,8 @@ class VllmPagedAdapter:
     """
 
     def __init__(self, runners: Iterable[Any], pager: Any,
-                 original_cpu_weights: tuple[list[Any], list[Any]] | None = None):
+                 original_cpu_weights: tuple[list[Any], list[Any]] | None = None, *,
+                 bind_from_cpu: bool = False):
         version = installed_vllm_version()
         if version.split("+")[0] != SUPPORTED_VLLM_VERSION:
             raise RuntimeError(f"adapter inspected for vLLM {SUPPORTED_VLLM_VERSION}; found {version}")
@@ -144,7 +145,7 @@ class VllmPagedAdapter:
         self._attached = False
         self._next_layer = 0
         self._inflight: int | None = None
-        self.layer_reports = [inspect_runner(runner) for runner in self.runners]
+        self.layer_reports = [self._inspect_runner(runner) for runner in self.runners]
         if len({(row["experts"], row["hidden"], row["intermediate"]) for row in self.layer_reports}) != 1:
             raise ValueError("this pager adapter requires homogeneous expert layers")
         if original_cpu_weights is None:
@@ -159,7 +160,9 @@ class VllmPagedAdapter:
             first, second = pager.layer_tensors(layer)
             shape = validate_weight_layout(first, second, require_cuda=True)
             routed = runner.routed_experts
-            if first.device != routed.w13_weight.device or second.device != routed.w2_weight.device:
+            staged = (bind_from_cpu and routed.w13_weight.device.type == "cpu"
+                      and routed.w2_weight.device.type == "cpu")
+            if not staged and (first.device != routed.w13_weight.device or second.device != routed.w2_weight.device):
                 raise ValueError("VMM views and loaded vLLM parameters must use the same CUDA device")
             if tuple(first.shape) != tuple(routed.w13_weight.shape) or tuple(second.shape) != tuple(routed.w2_weight.shape):
                 raise ValueError("VMM view shapes do not match the vLLM expert parameters")
@@ -174,7 +177,7 @@ class VllmPagedAdapter:
         try:
             for layer, (runner, (first, second, shape)) in enumerate(zip(self.runners, views)):
                 routed = runner.routed_experts
-                record = _Binding(runner, originals13[layer], originals2[layer], routed.w13_weight.device,
+                record = _Binding(runner, originals13[layer], originals2[layer], first.device,
                                   first.data_ptr(), second.data_ptr(), shape)
                 self._bindings.append(record)
                 routed.w13_weight.data = first
@@ -186,10 +189,14 @@ class VllmPagedAdapter:
             for handle in self._handles:
                 handle.remove()
             for record in self._bindings:
-                record.runner.routed_experts.w13_weight.data = record.original_cpu_w13.to(record.original_device)
-                record.runner.routed_experts.w2_weight.data = record.original_cpu_w2.to(record.original_device)
+                destination = "cpu" if bind_from_cpu else record.original_device
+                record.runner.routed_experts.w13_weight.data = record.original_cpu_w13.to(destination)
+                record.runner.routed_experts.w2_weight.data = record.original_cpu_w2.to(destination)
             self._bindings.clear()
             raise
+
+    def _inspect_runner(self, runner):
+        return inspect_runner(runner)  # Legacy single-rank policy remains strict.
 
     def _pre_hook(self, layer: int):
         def hook(module: Any, args: Any) -> None:
