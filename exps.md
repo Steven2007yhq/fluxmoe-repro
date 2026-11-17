@@ -524,7 +524,9 @@ Steven2007yhq/fluxmoe-repro
   - r1 `run-r1.k9aV6pYF`，commit `dcb3b43`，`a20711741a56765ee30a6914939ac288e8cb814371af2c9ae0835487f6bdc4d1`：沿用 H22 的点配置，GPU KV 4 GiB/rank、`max_num_batched_tokens=128`。11-17 10:30:26–12:44:11 UTC，Q1-H、Q1-B 完成，资格核对失败（见上）。结果包 SHA256 `161b7be6ba4c15954a38fc3d1a5248861796ea58cd91ca1683386bd051947616`。
   - r2 `run-r2.KecmJ0WI`，commit `9ae96b6`，`8588d4244282c7b967ee066e770dc0e424e3496fe17a4949b30496a70f517754`：GPU KV 改为两臂在 90% 预算内的最大共同值 7,926 MiB/rank（运行时预留仍按账本的 2 GiB），`max_num_batched_tokens=128`。已上传，未启动；改为对齐 `max_num_batched_tokens` 后作废。
   - 显存探测 `probe-r1.0PXPHrkP`，commit `ddfd830`，`7c4cba885d323d5e99357dbcd0127f5d90b4f2dd79b5df11aa3aa8467360c555`：`max_num_batched_tokens` 改为 8192（vLLM 0.29 离线 `LLM` 在显存小于 70 GiB 的卡上的默认值；论文未写此参数）。一步 8192 个 prefill token 的激活远大于 128 时，账本里 2 GiB 的运行时预留需要实测。B 臂（KV 仍为 4 GiB），预热后用 workload 的 prompt token 拼出长度 5,231 与 2,961 的两条 prompt，各生成 1 token，使一步调度满 8,192 个 prefill token，记录这一段内各 rank 的峰值显存（torch 分配器的峰值保留量加上分配器之外的占用）。11-17 12:48:54–12:59:37 UTC 运行，两条 prompt 在同一步调度，共 8,192 个 token。峰值占用 rank 0 为 38,487,326,720 B、rank 1 为 41,029,074,944 B；扣除账本中的 dense、KV、两层复用块与压缩源后，运行时的实际占用为 rank 0 4,271,310,536 B、rank 1 4,263,654,118 B（约 3.98 GiB），其中 torch 在 dense 与 KV 之外的峰值保留量两 rank 都是 1,861,738,496 B，其余是分配器之外的 CUDA 上下文、NCCL 与库工作区等。结果包 SHA256 `6a6a19580565502afc4dcde84762be7fb4e94877f03a28e3d44e3b65da918d2f`。
-  - r3 `run-r3.xFElRFGE`，commit `ddfd830`，`46da657b39634d30f85e66c609f72f0f4727aa8ea149dbdf32e540b84941afea`：`max_num_batched_tokens=8192`。运行时预留取探测中较大的 rank 0 值，向上取整到 MiB，为 4,271,898,624 B/rank，写入两臂账本；GPU KV 取两臂四个 rank 在 90% 预算内余量的最小值，为 5,900 MiB/rank（6,186,598,400 B，可容纳 94,400 个 token），瓶颈仍是 B 的 rank 1，32 条请求跑满需要 8,305 MiB/rank。点配置与两臂策略由 `python -m fluxmoe.tp2pp1.timing_point` 按探测结果和 `probe-r1` 的点配置生成（输出与交付包逐字节相同；逻辑：runtime = max_rank(峰值 − dense − KV − 两层复用块 − 压缩源)，KV = min_{arm,rank}(预算 − dense − runtime − 两层复用块 − 压缩源)，再用 `long_policy` 重算两臂账本）；启动前在服务器上用 CPU 核对两臂策略可由服务器端 cache512 清单重建、资产哈希一致。11-17 13:01:37 UTC 启动。
+  - r3 `run-r3.xFElRFGE`，commit `ddfd830`，`46da657b39634d30f85e66c609f72f0f4727aa8ea149dbdf32e540b84941afea`：`max_num_batched_tokens=8192`。运行时预留取探测中较大的 rank 0 值，向上取整到 MiB，为 4,271,898,624 B/rank，写入两臂账本；GPU KV 取两臂四个 rank 在 90% 预算内余量的最小值，为 5,900 MiB/rank（6,186,598,400 B，可容纳 94,400 个 token），瓶颈仍是 B 的 rank 1，32 条请求跑满需要 8,305 MiB/rank。点配置与两臂策略由 `python -m fluxmoe.tp2pp1.timing_point` 按探测结果和 `probe-r1` 的点配置生成（输出与交付包逐字节相同；逻辑：runtime = max_rank(峰值 − dense − KV − 两层复用块 − 压缩源)，KV = min_{arm,rank}(预算 − dense − runtime − 两层复用块 − 压缩源)，再用 `long_policy` 重算两臂账本）；启动前在服务器上用 CPU 核对两臂策略可由服务器端 cache512 清单重建、资产哈希一致。11-17 13:01:37 UTC 启动，Q1-H、Q1-B 完成且资格核对通过；F1-H 于 14:57:43 开始，15:15:29 因发现主机内存的 NUMA 位置不受控（见结果）而停止。结果包 SHA256 `54e79c3cd175cc1ced497b3d70c20730d30d5e08d7f0e6e70f57454f3b4f1bf8`。
+  - H2D 带宽测试 `numa-h2d.AqioA2JF`，commit `92a6cf1`，`2aaea23dbffb388333dbd63a666c41b28ba6657bc80402e4aa885480e28151a8`：`fluxmoe/tp2pp1/numa_h2d.py` 用 libnuma 的 `numa_set_membind` 依次在 NUMA 节点 0、3、4、7 上各分配两块 2 GiB pinned 缓冲（`/proc/self/numa_maps` 核对页全部落在目标节点），每次测量向 GPU 发 16 次 256 MiB 的 `copy_`，轮流取缓冲中不同的切片，按 CUDA event 计 GB/s，1 轮预热后取 3 轮。测单卡（GPU 3、GPU 4 各自逐节点）与两卡同时拷贝（两卡源节点的 16 种组合）。11-17 15:18 UTC 运行，开始前所有 GPU 无计算进程。结果包 SHA256 `28804e32b0185ff6abf46cdace2f7133b4afbf5a2d6232fd6c7d4c20ae99c358`。
+  - r4 `run-r4.qncuEYDp`，commit `372639c`，`cef186fb71b5ec02d10889a8ca31b222d705aee6dd93970b3bd7d6de7fa6d50f`：在 r3 基础上，每个 worker 在加载模型前把内存策略设为 MPOL_BIND，rank 0（GPU 3）绑节点 7、rank 1（GPU 4）绑节点 4，即带宽测试中两卡同时拷贝最快的组合；专家 pinned 源与 host-KV 池都在绑定之后分配。节点写在点配置的 `configuration.host_memory_nodes`，由 `python -m fluxmoe.tp2pp1.timing_point … 7,4` 以与 r3 相同的输入生成，两臂策略与 r3 逐字节相同。每个 rank 计时结束时记录本进程内存在各节点上的字节数（`host_numa_bytes`）。11-17 15:23:12 UTC 启动。Q1-H 加载完成后读 `/proc/<pid>/numa_maps`：rank 0 有 48.86 GiB 在节点 7；rank 1 有 44.39 GiB 在节点 4、4.63 GiB 在节点 7，后者是绑定前分配的 Python 堆等小块，含专家 pinned 源与 host-KV 池的 42.12 GiB 匿名映射全部在节点 4。
 - 结果：r1 两个资格运行（GPU KV 4 GiB 使 Bact 只有约 21，`max_num_batched_tokens=128` 把 prefill 拆成多步，均不对应论文配置，只作记录）：
 
   | | Q1-H | Q1-B |
@@ -537,4 +539,22 @@ Steven2007yhq/fluxmoe-repro
   | 步数（纯解码） | 6,209（6,191） | 6,209（6,191） |
   | 加载 / 预热（s） | 662.8 / 30.2 | 614.9 / 18.0 |
 
-- 记录：r1 结果在 `results/timing-first-point/run-r1.k9aV6pYF/fetch.oRw0TDld/`
+  r3 两个资格运行（两臂 5,297 步调度完全相同，131,072 个输出 token 逐个相同；两臂推理期各有 2 次 Triton JIT，`fused_moe_kernel` 与 `kernel_unified_attention` 各一次）：
+
+  | | Q1-H | Q1-B |
+  | --- | --- | --- |
+  | 吞吐（token/s） | 41.87 | 57.39 |
+  | 平均 TTFT（ms） | 767.8 | 584.1 |
+  | 平均 TPOT（ms） | 625.9 | 455.0 |
+  | 纯解码步前向（ms） | 586.5 | 426.7 |
+  | 纯解码步平均 Bact | 24.75 | 24.75 |
+  | 步数（纯解码） | 5,297（5,294） | 5,297（5,294） |
+  | 加载 / 预热（s） | 613.4 / 19.0 | 617.5 / 14.0 |
+
+  B 的纯解码前向比 H 低 27.2%，r1 为 41%。纯解码步的前向时间几乎不随批大小变化（r3 H 在批大小 1 与 32 时为 536.6 与 590.2 ms），同一批大小下比较：H 从 r1 到 r3 在各批大小上都少约 80 ms（批大小 32 时 670.5 → 590.2 ms，批大小 1 时 620.0 → 536.6 ms），B 则多 29–38 ms（399.3 → 427.9、370.7 → 408.6 ms）。两次运行每步的分页工作完全相同（32 次 H2D 拷贝、224 次解码 launch，RAW/WAR 等待次数相同），两臂策略只有 KV 与运行时预留两个预算数字不同，r1 到 r3 的代码改动不涉及前向路径；变化的是每个引擎每步的固定开销。H 每 rank 每步搬 5.25 GiB，全部在 28–31 层、不能与其他层的计算重叠，B 的 rank 0 每步搬 7 GiB，分散在 32 层中，两臂步时都受 H2D 带宽影响。
+
+  服务器为两 socket、8 个 NUMA 节点，只有节点 0、3（socket 0）和 4、7（socket 1）有内存；GPU 3、4 在 socket 1 上，GPU 3 的本地节点 5 没有内存。r3 停止前，socket 1 的节点 4、7 只剩 4.5 与 0.6 GiB 空闲，page cache 占 144 GiB；worker 由 vLLM 绑了本地 CPU，但没有绑内存，`zone_reclaim_mode=0` 时本 socket 内存不足会直接到另一个 socket 分配。当时 F1-H 的 rank 0 进程约 41 GiB 的内存在节点 4（9.4 GiB）与节点 7（31.8 GiB），rank 1 在节点 4（41.6 GiB）。主机内存落在哪个节点取决于每次加载时各节点的空闲量，r1、r3 各槽的分布没有记录。
+
+  带宽测试（GB/s，取 3 轮的典型值）：单卡时，两卡从节点 4、7 读都约 26.5，从节点 0、3 读约 25.0；GPU 4 单独从节点 7 读只有 20.0–20.2，但两卡同时、GPU 3 读其他节点时 GPU 4 从节点 7 读到 25.7–26.4，原因未查。两卡同时拷贝时，GPU 3 读节点 7、GPU 4 读节点 4 为 26.7 / 26.7；两卡读同一个 socket 1 节点时降到 22.1 / 24.0（节点 4）、22.9 / 22.7（节点 7）；读同一个 socket 0 节点时降到 12.6 / 12.8；GPU 3 读节点 3 而 GPU 4 读 socket 1 节点时，GPU 3 为 20.8–21.0。即两卡共用一个节点时带宽损失最大，单纯跨 socket 只损失约 6%。r1 与 r3 之间 H 每步约 80 ms 的差别，相当于每步 5.25 GiB 的搬运从 26.7 GB/s 降到约 19.4 GB/s，在测得的范围内。
+
+- 记录：r1 结果在 `results/timing-first-point/run-r1.k9aV6pYF/fetch.oRw0TDld/`，r3 在 `run-r3.xFElRFGE/fetch.iggEZpvk/`，带宽测试在 `numa-h2d.AqioA2JF/fetch.D4rcFmPG/`
