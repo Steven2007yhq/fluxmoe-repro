@@ -74,7 +74,7 @@
 | 图 12，附录 B | FluxMoE 对 FluxMoE-TP 的离线吞吐、TTFT、TPOT | TP2。三模型合计：吞吐差 ≤3.9%，TPOT 差 ≤2.6%，TTFT 最多低 14.9% | 前置：TP-only 变体；FluxMoE 侧复用图 5 的运行 | 未开始 |
 | 图 13，附录 B | FluxMoE 对 FluxMoE-TP 的在线 CDF | 10 req/s；FluxMoE-TP 的 P50 低 13.6%（14.4%），P95 低 12.0%（6.7%），并发 256（512） | 图 12 的前置项加上图 9 的在线驱动 | 未开始 |
 | 图 11，附录 A（Mixtral 面板） | exponent 符号 0…255、mantissa 符号 0…127 的分布 | 第 0 层预训练 BF16 routed-expert 权重 | 只需 CPU | **已完成**：[figure11.png](../results/real_weight_server/mixtral-offline.FqxVN6/figures/figure11.png) · [手册](REAL_WEIGHT_EXPERIMENTS.md) |
-| 表 7，Exp#8 | WikiText-2 困惑度，vLLM 对 FluxMoE | WikiText-2-Raw-v1 test；LlamaTokenizerFast；334,659 token、651 个窗口；窗口 2048、步长 512，只计新 token；batch 1；TP/EP 4/4。两侧都是 3.6976，差值 0.0000 | 4×A40。vLLM 全驻留 TP4 放得下（23.5 GB/卡）。FluxMoE 侧需要 TP4/EP4，现有 4 卡路径是 TP2/PP2/EP2，否则需标为并行度偏差 | 未开始 |
+| 表 7，Exp#8 | WikiText-2 困惑度，vLLM 对 FluxMoE | WikiText-2-Raw-v1 test；LlamaTokenizerFast；334,659 token、651 个窗口；窗口 2048、步长 512，只计新 token；batch 1；TP/EP 4/4。两侧都是 3.6976，差值 0.0000 | 4×A40，两侧 TP/EP 4/4。FluxMoE 侧用 `fluxmoe/tp4ep4`：每层一个 gate_up、一个 down 放 CPU，按层轮转到不同 rank（每 rank 12.5%），其余压缩常驻、按层解码 | **已完成**：334,659 token、651 窗口，两侧都是 3.6980，差值 0.0000，逐 token 对数概率逐位相同 · [报告](../results/table7-wikitext2-ppl/run-r1.T2sJHGKS/REPORT.md) |
 
 ### 非论文的迁移补充实验
 
@@ -142,7 +142,7 @@
 
 ## 当前结论
 
-Mixtral 两卡 TP2/PP1/EP2 的加载、分页、host-KV 换出恢复和长负载生成已经在 A40 上取得正确性证据，两臂输出逐位一致。与独立参考的剩余偏差来自 RoPE 缓存构建设备，改为在 GPU 上构建后，H、B 两臂的完整 32×4096 回放都与参考逐位置一致。图 11 的 Mixtral 面板已完成，其余图表都还没有正式数据；vLLM-O、KTransformers、FluxMoE-TP、真实 GPU planner 和在线驱动都尚未实现。
+Mixtral 两卡 TP2/PP1/EP2 的加载、分页、host-KV 换出恢复和长负载生成已经在 A40 上取得正确性证据，两臂输出逐位一致。与独立参考的剩余偏差来自 RoPE 缓存构建设备，改为在 GPU 上构建后，H、B 两臂的完整 32×4096 回放都与参考逐位置一致。图 11 的 Mixtral 面板和表 7 已完成，其余图表都还没有正式数据；vLLM-O、KTransformers、FluxMoE-TP、真实 GPU planner 和在线驱动都尚未实现。
 
 ## 范围外
 

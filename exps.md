@@ -497,3 +497,16 @@ Steven2007yhq/fluxmoe-repro
   - r7 `rope-gpu-full-replay-prep-r7.MSdV6o1F` `6f226e4c8ac8da43caedd1c3c1ef41a7c3693266fc86e06e6e3dbad913fce0e0`：带上 `native/` 源码并由驱动指定 CPU 编解码库，08:36:59–09:29:25 运行，成功
 - 结果：r7（attempt `6ded78f991474817a9a2c6482d3398dc`，52.4 分钟，峰值累计 RSS 143.96 GiB）的 131,072 个 greedy 预测与四卡参考 0 处差异，相对旧 H/B 历史的 277 处改变与旧差异逐条相同，17 个 host-KV 恢复页逐位复算通过。与 r5 的方法原件相比，`outputs.json` 逐字节相同，251 个采集与 KV 文件中全部采样张量和 KV 页原件逐字节相同，其余元数据文件去掉进程号和 vLLM 随机请求 ID 后缀后相同。合并进仓库的运行时可以替代封存包使用。
 - 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/rope-gpu-full-replay-prep-r7.MSdV6o1F/LIVE_REPORT.md`；r6 原件在 `.../rope-gpu-full-replay-prep-r6.3g0Y8yJe/recovery-B.c1VziqKU`
+
+### H30 表 7：WikiText-2 困惑度，vLLM 与 FluxMoE（TP/EP 4/4）
+
+- 时间与机器：2026-11-17 09:50:42–10:06:55 UTC，服务器 4×A40（GPU 1–4，两对 NV4，对间 SYS），助手经 SSH 执行
+- 模型与数据：Mixtral（固定 revision，checkpoint 自带 tokenizer，transformers 5.17 中类名为 `TokenizersBackend`）；HF `Salesforce/wikitext` 修订 `b08601e04326c79dfdd32d625aee71d232d685c3` 的 `wikitext-2-raw-v1/test-00000-of-00001.parquet`（SHA256 `5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91`），本机用 pyarrow 21.0.0 取出 `text` 列，存为 4,358 个字符串的 JSON（`results/table7-wikitext2-ppl/data/wikitext-2-raw-v1-test.json`，SHA256 `5c8877eeabb3b8afc09f8ec35194fdac8c55acaa25de738d27000876d7c73e4c`）
+- 内容与方法：按论文附录 C，全部条目以 `\n\n` 拼接后整体编码，不加 BOS/EOS；窗口 2048、步长 512，重叠部分只作上下文，每窗只给新进入的 token 计分，首窗位置 0 不计分；每窗一个请求、batch 1，不复用 KV，不开前缀缓存。对数概率取 vLLM `prompt_logprobs=0` 返回的 prompt token 值。两臂共用 `fluxmoe/tp4ep4/perplexity.py` 和相同引擎参数，只有 `load_format` 不同：vLLM 臂为原生 `safetensors` 全驻留；FluxMoE 臂为新实现的 `fluxmoe_tp4ep4`，vLLM 原生加载后把每个 rank 的两个本地专家换成分页视图。FluxMoE 的放置是每层一个 gate_up、一个 down 放 pinned CPU，按层轮转到不同 rank（第 l 层 gate_up 在 rank l mod 4，down 在 rank (l+2) mod 4，都取本地专家 0），每 rank 16 个投影、恰为其 routed 字节的 12.5%；其余 112 个投影用原生编码器压缩后常驻 GPU，按层解码到 VMM 双缓冲。比较两臂困惑度与每个计分 token 对数概率的位型。
+- 超参：TP4、EP4（linear 放置）、BF16、eager、TRITON_ATTN、Triton MoE、`max_model_len=4096`、`max_num_batched_tokens=4096`、`max_num_seqs=1`、每 rank 2 GiB KV、block 16、`max_tokens=1`、temperature 0；`NCCL_P2P_LEVEL=NVL`、`NCCL_CUMEM_ENABLE=0`、`CUDA_MODULE_LOADING=EAGER`
+- 种子：vLLM seed 27415，`PYTHONHASHSEED=27415`
+- 环境：同 H15；FluxMoE 臂的预编译库为 K1 `60b36586…`、CPU 编解码 `14aed14f…`（与 H29 r7 相同），VMM `2ec06c8e…`（服务器上已有的双块 VMM 库，源码哈希与 `native/paged_arena.cpp` 一致）
+- commit：`57ae15f`
+- 交付包 SHA256：`results/table7-wikitext2-ppl/run-r1.T2sJHGKS` `ef88b7a5c52e0f8b8d74a43c20852c39b4071fa9f1658b84e2704ea646f1a350`
+- 结果：334,660 个 token，651 个窗口，334,659 个计分 token，与论文相同。两臂困惑度都是 3.6980（3.6980485284…），差值 0.0000，334,659 个对数概率逐位相同；论文两臂为 3.6976（L40S、vLLM 0.23）。加载完成后 vLLM 统计的 torch 显存占用为 vLLM 臂 21.76 GiB/rank、FluxMoE 臂 0.76 GiB/rank。耗时：vLLM 臂加载 30.7 s、评测 201.0 s，FluxMoE 臂加载 404.9 s（含 CPU 压缩）、评测 311.7 s，仅作记录。
+- 记录：`results/table7-wikitext2-ppl/run-r1.T2sJHGKS/REPORT.md`；结果包 SHA256 `7a6b1137d4b7116e8267635c0241c5513ca5fe69651081bce1d76e4d97b8fa45`
