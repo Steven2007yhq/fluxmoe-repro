@@ -12,12 +12,29 @@ def method_kv_transfer_options(directory):
     return connector_config(directory, HOST_KV)
 
 
+def timing_kv_transfer_options():
+    """计时运行：原生 OffloadingConnector 加同一私有 host 池，不做见证哈希。"""
+    return {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "fail",
+        "kv_connector_extra_config": {
+            "cpu_bytes_to_use": HOST_KV,
+            "blocks_per_chunk": 1,
+            "offload_prompt_only": False,
+            "spec_name": "PrivateRankCPUOffloadingSpec",
+            "spec_module_path": "fluxmoe.tp2pp1.pp1_long_private_kv",
+        },
+    }
+
+
 def validate_long_method_config(config, model_config):
     transfer = config.kv_transfer_config
     cache = config.cache_config
-    directory = Path(os.environ["FLUXMOE_PP1_LONG_KV_WITNESS"])
-    expected = method_kv_transfer_options(directory)
-    need(directory.is_absolute() and directory.is_dir() and transfer is not None
+    # 设置了见证目录时用见证连接器，否则为计时运行的原生连接器
+    witness = os.environ.get("FLUXMOE_PP1_LONG_KV_WITNESS")
+    expected = method_kv_transfer_options(Path(witness)) if witness else timing_kv_transfer_options()
+    need((witness is None or Path(witness).is_absolute() and Path(witness).is_dir()) and transfer is not None
          and all(getattr(transfer, key) == value for key, value in expected.items())
          and transfer.kv_connector_extra_config["offload_prompt_only"] is False,
          "witnessed native private KV configuration differs")

@@ -8,7 +8,7 @@ from fluxmoe.tp2pp1.pp1_long_config import need, read
 from fluxmoe.tp2pp1 import pp1_long_capture as capture
 
 
-def install_static(worker):
+def install_static(worker, bridge=True):
     from fluxmoe.tp2pp1.pp1_cache import expected
     from fluxmoe.tp2pp1.pp1_policy import key_text
     from fluxmoe.tp2pp1.pp1_runtime import Bridge, PaperController
@@ -37,7 +37,8 @@ def install_static(worker):
          "original short loader proof or long placement differs")
     pager.state.metadata._collect = types.MethodType(functions(type(pager.state.metadata))["B"],
                                                      pager.state.metadata)
-    controller.bridge = Bridge(worker, controller.manager)
+    if bridge:
+        controller.bridge = Bridge(worker, controller.manager)
     worker._long_static_baseline = dict(pager.counters)
     return dict(identity, placement=backends, independent_checkpoint_oracle=True,
                 CPU_expert_bytes=receipt["h2d_bytes"], compressed_sources=len(pager._sources),
