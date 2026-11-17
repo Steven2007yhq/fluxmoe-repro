@@ -4,7 +4,7 @@ from copy import copy
 import os
 from pathlib import Path
 
-from fluxmoe.tp2pp1.pp1_long_config import GPU_KV, HOST_KV, KV_LAYOUT, need, validate_long_config
+from fluxmoe.tp2pp1.pp1_long_config import HOST_KV, KV_LAYOUT, need, point_gpu_kv, validate_long_config
 from fluxmoe.tp2pp1.pp1_long_witness import PAYLOAD_BYTES, connector_config
 
 
@@ -39,7 +39,7 @@ def validate_long_method_config(config, model_config):
          and transfer.kv_connector_extra_config["offload_prompt_only"] is False,
          "witnessed native private KV configuration differs")
     need(cache.kv_offloading_size is None and cache.kv_offloading_backend == "native"
-         and cache.num_gpu_blocks_override == GPU_KV // PAYLOAD_BYTES
+         and cache.num_gpu_blocks_override == point_gpu_kv() // PAYLOAD_BYTES
          and os.environ.get("VLLM_KV_CACHE_LAYOUT") == KV_LAYOUT,
          "native KV budgets or layout differ")
     # The explicit connector carries the host byte budget. Project only these

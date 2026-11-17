@@ -16,7 +16,7 @@ import sys
 import time
 import traceback
 
-from fluxmoe.tp2pp1.pp1_long_config import GPU_KV, HOST_KV, MAX_LEN, FLAGS
+from fluxmoe.tp2pp1.pp1_long_config import HOST_KV, MAX_LEN, FLAGS
 
 GIB = 1 << 30
 BLOCK_SIZE = 16
@@ -208,9 +208,9 @@ def _admit_arm_workers(config, work, arm):
     _query_gpu(control, "before-method", config["gpu_uuids"], limits, launch_binding=binding)
 
 
-def verify_assets(config):
+def verify_assets(config, point_sha256=POINT_SHA256):
     inputs = Path(config["inputs"])
-    point = _bound_json(str(inputs / "POINT.json"), POINT_SHA256, "long point")
+    point = _bound_json(str(inputs / "POINT.json"), point_sha256, "long point")
     reuse = _bound_json(str(inputs / "SHORT_REUSE.json"), SHORT_REUSE_SHA256, "short A/B assets")
     require(digest(inputs / f"STATIC_POLICY_{config['arm']}.json") == point["arm_policy_sha256"][config["arm"]],
             "long placement policy differs")
@@ -231,7 +231,7 @@ def verify_assets(config):
     return reuse
 
 
-def launch_environment(config, work, reuse):
+def launch_environment(config, work, reuse, point_sha256=POINT_SHA256):
     method = work / "method"
     arm = config["arm"]
     return {
@@ -268,7 +268,7 @@ def launch_environment(config, work, reuse):
         "FLUXMOE_PP1_LONG_ARM": arm,
         "FLUXMOE_PP1_LONG_WORK": str(work),
         "FLUXMOE_PP1_LONG_POINT": str(Path(config["inputs"]) / "POINT.json"),
-        "FLUXMOE_PP1_LONG_POINT_SHA256": POINT_SHA256,
+        "FLUXMOE_PP1_LONG_POINT_SHA256": point_sha256,
         "FLUXMOE_PAPER_PLANS": str(Path(config["inputs"]) / f"STATIC_POLICY_{arm}.json"),
         "FLUXMOE_PAPER_FULL_CACHE": reuse["cache512"]["manifest"],
         "FLUXMOE_CPU_CODEC_LIBRARY": reuse["native"]["cpu"]["path"],
@@ -285,13 +285,14 @@ def engine_options(config, directory):
     from fluxmoe.ep2_validation import engine_config
     from fluxmoe.tp2pp1.pp1_long_runtime_config import method_kv_transfer_options
 
-    options = engine_config(32, MAX_LEN, GPU_KV)
+    gpu_kv = read_json(Path(config["inputs"]) / "POINT.json")["GPU_KV"]["bytes_per_rank"]
+    options = engine_config(32, MAX_LEN, gpu_kv)
     options["compilation_config"]["pass_config"] = {"enable_sp": False}
     return dict(
         options, model=config["checkpoint"], tokenizer=config["checkpoint"],
         load_format="fluxmoe_tp2ep2_paper_cached_long", trust_remote_code=False,
         model_loader_extra_config=dict(experimental_tp2pp1_cache=True, confirm_CTA128=True, max_trace_events=0),
-        num_gpu_blocks_override=config["gpu_blocks"], kv_offloading_backend="native",
+        num_gpu_blocks_override=gpu_kv // PAGE_BYTES_PER_RANK, kv_offloading_backend="native",
         kv_transfer_config=method_kv_transfer_options(directory), shutdown_timeout=20,
     )
 

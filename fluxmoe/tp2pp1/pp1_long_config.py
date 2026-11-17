@@ -52,7 +52,7 @@ def object_sha(obj):
     return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
 
 
-def long_policy(cache, arm):
+def long_policy(cache, arm, gpu_kv=GPU_KV):
     from fluxmoe.tp2pp1.pp1_cache import cache_view, load_exact
     from fluxmoe.tp2pp1.pp1_policy import Budget, specs_from_manifest, text_key
 
@@ -62,7 +62,7 @@ def long_policy(cache, arm):
     ranks = {}
     for rank in range(2):
         row = prior["ranks"][str(rank)]
-        budget = replace(Budget(**row["budget_parameters"]),kv=GPU_KV)
+        budget = replace(Budget(**row["budget_parameters"]),kv=gpu_kv)
         specs = specs_from_manifest(view,rank)
         backends = {text_key(k):v for k,v in row["plan"]["backends"].items()}
         account = budget.account(specs,backends)
@@ -71,6 +71,11 @@ def long_policy(cache, arm):
         ranks[str(rank)] = dict(row,budget_parameters=asdict(budget),plan=dict(row["plan"],budget=account))
     return source,dict(prior,ranks=ranks,protocol=f"tp2pp1-static-{arm.lower()}-cache512-long-v1",
                        host_KV_budget_bytes_aggregate=HOST_KV,declared_KV_layout=KV_LAYOUT,**FLAGS)
+
+
+def point_gpu_kv():
+    """当前点配置的每 rank GPU KV 字节数；点文件的哈希由加载器另行核对。"""
+    return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["GPU_KV"]["bytes_per_rank"]
 
 
 def validate_long_config(config, model_config):
@@ -83,7 +88,7 @@ def validate_long_config(config, model_config):
     need(model_config.max_model_len==MAX_LEN and config.use_v2_model_runner is True,"long V2 model envelope differs")
     need(scheduler.max_num_seqs==32 and scheduler.max_num_batched_tokens==128
          and scheduler.enable_chunked_prefill is True,"long scheduler envelope differs")
-    need(cache.block_size==16 and cache.kv_cache_memory_bytes==GPU_KV
+    need(cache.block_size==16 and cache.kv_cache_memory_bytes==point_gpu_kv()
          and cache.kv_offloading_size==24 and cache.kv_offloading_backend=="native"
          and cache.enable_prefix_caching is False,"long KV budget/backend differs")
     need(transfer is not None and transfer.kv_connector=="OffloadingConnector"
@@ -107,7 +112,7 @@ def qualified_long_cache():
     need(point["experiment"]==POINT and point["sequence"]["automatic_retries"]==0,"wrong long PP1 scope")
     arm = os.environ["FLUXMOE_PP1_LONG_ARM"]
     need(arm in ARM,"wrong long PP1 arm")
-    source,policy = long_policy(os.environ["FLUXMOE_PAPER_FULL_CACHE"],arm)
+    source,policy = long_policy(os.environ["FLUXMOE_PAPER_FULL_CACHE"],arm,point["GPU_KV"]["bytes_per_rank"])
     policy_path = Path(os.environ["FLUXMOE_PAPER_PLANS"])
     need(sha(policy_path)==point["arm_policy_sha256"][arm] and read(policy_path)==policy,"long static policy differs")
     return ARM[arm],cache_view(source),policy

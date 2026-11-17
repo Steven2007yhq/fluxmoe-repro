@@ -194,18 +194,20 @@ def main():
     inputs = args.inputs.resolve()
     config = dict(schema=1, arm=args.arm, gpu_uuids=list(driver.GPU_UUIDS), checkpoint=args.checkpoint,
                   inputs=str(inputs), request_manifest=str(inputs / "REQUEST_MANIFEST.json"),
-                  source_contract=str(inputs / "TARGET_KV_CAPABILITY.json"), gpu_blocks=4096)
+                  source_contract=str(inputs / "TARGET_KV_CAPABILITY.json"))
     output.mkdir(parents=True)
     write_json(output / "config.json", config)
     contract = driver._bound_json(config["source_contract"], driver.SOURCE_CONTRACT_SHA256, "vLLM source contract")
     versions = driver.check_installation(contract)
-    reuse = driver.verify_assets(config)
-    environment = driver.launch_environment(config, output, reuse)
+    # 点配置（含 GPU KV 预算）的身份由交付包 SHA256SUMS 保证，这里取所交付文件的哈希
+    point_sha256 = driver.digest(inputs / "POINT.json")
+    reuse = driver.verify_assets(config, point_sha256)
+    environment = driver.launch_environment(config, output, reuse, point_sha256)
     for name in ("FLUXMOE_PP1_LONG_KV_WITNESS", "NCCL_DEBUG", "NCCL_DEBUG_FILE"):
         del environment[name]
     for name in ("worker-phases", "host-pool", "paper-signals"):
         (output / "method" / name).mkdir(parents=True)
-    write_json(output / "launch.json", dict(versions=versions, env_overrides=environment))
+    write_json(output / "launch.json", dict(versions=versions, point_sha256=point_sha256, env_overrides=environment))
     argv = [sys.executable, "-B", "-m", "fluxmoe.tp2pp1.timing", "--engine", "--arm", args.arm, "--inputs", str(inputs),
             "--checkpoint", args.checkpoint, "--output", str(output), "--run-id", args.run_id]
     code = subprocess.call(argv, env={**os.environ, **environment})
