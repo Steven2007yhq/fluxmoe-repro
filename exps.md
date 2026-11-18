@@ -571,3 +571,28 @@ Steven2007yhq/fluxmoe-repro
   按配对差均值除以 H 均值，B 的吞吐高 45.3%，TTFT、TPOT、纯解码前向分别低 21.6%、30.8%、31.4%。同臂 5 次纯解码前向的样本 SD 为 0.12 ms（H）与 0.22 ms（B）。12 个槽的调度与输出完全相同：每槽 5,297 步（纯解码 5,294 步），32 个请求的输出 token 哈希全部一致；每槽推理期各 2 次 Triton JIT，与 r3 相同。与 r3 资格运行相比，绑定后 H 每步快 19.2 ms，B 快 37.3 ms。各槽主机内存：rank 0 在节点 7 上 70.4–73.1 GiB，rank 1 在节点 4 上 63.5–66.5 GiB、节点 7 上 4.4–5.2 GiB，其余节点都不到 1 GiB；B 的 rank 0 比 H 多约 1.8 GiB、rank 1 少约 2 GiB，与两臂 CPU 专家 7/3.5 GiB 对 5.25/5.25 GiB 的差一致。
 
 - 记录：r1 结果在 `results/timing-first-point/run-r1.k9aV6pYF/fetch.oRw0TDld/`，r3 在 `run-r3.xFElRFGE/fetch.iggEZpvk/`，带宽测试在 `numa-h2d.AqioA2JF/fetch.D4rcFmPG/`，r4 在 `run-r4.qncuEYDp/fetch.kXuUQf97/`（`summary.json` 为 `run-r4.qncuEYDp/aggregate.py` 的汇总输出）
+
+### H32 表 4 逐层物化计时（首点，两卡 TP2/PP1/EP2，H/B 两臂）
+
+- 时间与机器：2026-11-18 02:41 UTC 上传并启动，服务器 A40 3/4（NV4），助手经 SSH 执行。启动时 GPU 3 上有同账号的 sglang 进程（01:59 UTC 起），按 RUN.sh 等四张 A40 都空闲后才开始第一槽，L-H 于 04:41 UTC 开始。
+- 模型与数据：同 H22
+- 内容与方法：H31 r4 中 B（FluxMoE）的纯解码前向比 H（FluxMoE-H）低 31.4%，论文图 6(b) 在 \(B_{cfg}=32\) 时约低 20.6%（像素读数 0.503 对 0.634 s）。论文表 4 显示其 FluxMoE 每层仍有 7.72 ms stall。本实验按表 4 的口径测我们两臂每层的物化与 stall。计时入口 `fluxmoe/tp2pp1/timing.py` 加 `--layer-timing`：计时请求期间，分页器每次发起一层的加载（迭代开始时发起第 0、1 层，第 \(l\) 层释放时发起第 \(l+2\) 层），在计算流上记一个 event 作为发起时刻 \(t_{\text{issue}}\)，即计算流做完第 \(l\) 层 MoE（第 0、1 层为本次前向开始）的时刻。主机通常领先 GPU，若在空闲流上按主机发起时刻记，E2E 与窗口会含计算流的排队积压；论文的 event 也只记在加载流和推理流上；本层每条加载流（投影 × 后端各一条）在等待上一个占用该槽的层读完之后、拷贝或解压之前和之后各记一个 event；计算流在本层 MoE 开始、等待加载完成之前记一个 event 作为取用时刻 \(t_{\text{use}}\)。记 \(t_{\text{ready}}\) 为本层各加载流完成 event 的最大值，则 E2E 物化 \(=t_{\text{ready}}-t_{\text{issue}}\)，无 stall 窗口 \(=t_{\text{use}}-t_{\text{issue}}\)，stall \(=\max(0,\,t_{\text{ready}}-t_{\text{use}})\)；CPU 卸载与解压分别为该后端各流从最早开始到最晚完成的区间。每步结束后把已完成步的 event 换成毫秒数，逐层逐步写入 `layers.json`；`result.json` 汇总纯解码步上各量的均值、总体标准差与样本数，E2E 与窗口按层的后端组成分组（只走 CPU、只走压缩、两者都有），按 rank 分别统计并合并两 rank，另给每步各层 stall 之和。warmup 期间不记。
+- 超参、种子、环境：与 H31 r4 相同；点配置、两臂策略与主机内存绑定（rank 0 节点 7、rank 1 节点 4）逐字节相同
+- 运行：`results/timing-first-point/layer-r2.ujOjj2XM`，commit `c19293c`，交付包 SHA256 `ccffb305d69e35f84e6496977b32121f643e3c5533190212a655bc216717f18f`。L-H、L-B 各一槽，串行。
+- 本机检查：用 RTX 4060 与借用的 `/run/media/steve/Lenovo/CS336/assignment1-basics/.venv`（torch 2.11.0+cu130）按双槽预取协议驱动 `LayerTiming`（6 层，前 4 层以矩阵乘代替解压，后 2 层从 pinned 内存拷 256 MiB，每步开始前同步），CPU 卸载耗时与单独测的拷贝时间一致（53.4 对 53.4 ms），各字段与 stall 的关系符合定义；加载流由上一层释放 event 放行，可比发起 event 早几微秒开始。
+- 结果：L-H 04:41–05:42 UTC，L-B 05:42–06:27 UTC，各 5,297 步（纯解码 5,294 步），worker 正常退出，每槽推理期 2 次 Triton JIT。插桩没有改变运行：两臂 32 个请求的输出 token 哈希与 r4 全部 10 个正式槽相同，纯解码前向 H 566.99 ms、B 388.90 ms，落在 r4 同臂 5 次的范围内（566.86–567.18、388.53–389.06）；主机内存分布与 r4 相同（rank 0 在节点 7 上 70.9 / 72.6 GiB，rank 1 在节点 4 上 65.8 / 64.0 GiB、节点 7 上 4.9 GiB）。结果包 SHA256 `61cdcc16123b1dad54ddac8e1e4a0a56b77603664c0895456b10fa53211af4e0`。
+
+  纯解码步逐层物化（ms，两 rank 合并，均值 ± 总体 SD；论文为表 4 的 \(B_{cfg}=32\)，每步 stall 按每层均值 × 32 换算）：
+
+  | | B | 论文 FluxMoE | H | 论文 FluxMoE-H |
+  | --- | --- | --- | --- | --- |
+  | CPU 卸载 | 7.42 ± 2.39（rank 0 9.80，rank 1 5.04） | 15.37 | 79.36 ± 8.82 | 126.10 |
+  | 解压 | 10.11 ± 1.07 | 3.12 | 10.76 ± 0.33 | 3.50 |
+  | E2E 物化 | 10.47 ± 1.88 | 28.13 | C 96.04 ± 12.98，D 11.07 ± 1.74 | C 200.74，D 3.51 |
+  | 无 stall 窗口 | 21.24 ± 2.43 | 21.19 | C 48.44 ± 36.73，D 22.82 ± 2.66 | C 100.30，D 13.46 |
+  | 每层平均 stall | 0.002 | 7.72 | 5.95 | 13.05 |
+  | 每步 stall | 0.07 ± 0.11 | 约 247 | 190.42 ± 8.89 | 约 418 |
+
+  B 的 CPU 卸载是 rank 0 拷 expert 0 的 gate_up（224 MiB）、rank 1 拷 expert 0 的 down（112 MiB），合 24.0 与 23.3 GB/s；E2E 约等于较慢的解压，始终短于窗口，只有 rank 0 的第 31 层偶有 stall（每步均值 0.14 ms）。H 的 stall 全在 CPU 层 28–31，每层均值 76.1、19.1、76.2、19.0 ms。CPU 层 gate_up、down 各一条流，相邻两个 CPU 层的拷贝同时在途：第 28、29 层共 2.82 GB 从第 26 层释放起约 105 ms 拷完（第 29 层 E2E 103.0 ms 加第 28 层窗口 3.4 ms，减去第 28 层 attention），合约 26.7 GB/s，与带宽测试中两卡同时拷贝的值相同；单层 CPU 卸载区间为 70.4 或 88.1 ms，取决于两条流与相邻层拷贝的交错。H 第 28 层的窗口（第 27 层 attention 与 MoE 加第 28 层 attention）只有 3.4 ms，而压缩层同样跨度的窗口约 22.8 ms：这一段没有并发的解压。B 每层 12.15 ms，约等于解压 10.11 ms 加 2 ms。
+
+- 记录：`results/timing-first-point/layer-r2.ujOjj2XM/fetch.mulFfCi7/`，逐层逐步数据在各槽的 `layers.json`
