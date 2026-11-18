@@ -99,11 +99,12 @@ def run(manifest_path, output, cache, layer=0, expert=0, projection="gate_up",
 
 
 def main():
+    from .cuda_codec import DECODERS
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest",required=True);p.add_argument("--output",required=True);p.add_argument("--cache",required=True)
     p.add_argument("--layer",type=int,default=0);p.add_argument("--expert",type=int,default=0)
     p.add_argument("--projection",choices=["gate_up","down"],default="gate_up")
-    p.add_argument("--modes",nargs="+",choices=["tree","lookup","tiled","bulk","buffered","vectorized","packed"],default=["tree","lookup","tiled","bulk","buffered","vectorized","packed"])
+    p.add_argument("--modes",nargs="+",choices=list(DECODERS),default=["tree","lookup","tiled","bulk","buffered","vectorized","packed"])
     p.add_argument("--warmup",type=int,default=5);p.add_argument("--samples",type=int,default=20);p.add_argument("--runs",type=int,default=3)
     p.add_argument("--chunk-size",type=int,default=256)
     a=p.parse_args();run(a.manifest,a.output,a.cache,a.layer,a.expert,a.projection,a.modes,a.warmup,a.samples,a.runs,a.chunk_size)

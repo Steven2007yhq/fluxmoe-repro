@@ -40,6 +40,7 @@ from .codec import HEADER_BYTES, _canonical_codes, decompress_bf16, compress_bf1
 _ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_LIBRARY = _ROOT / "native" / "build" / "libfluxmoe_huffman.so"
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
+DECODERS = {"tree": 0, "lookup": 1, "tiled": 2, "bulk": 3, "buffered": 4, "vectorized": 5, "packed": 6, "dfloat11": 7}
 _LIBRARY_HASHES: dict[str, str] = {}
 
 
@@ -224,7 +225,7 @@ def _load_library() -> ctypes.CDLL:
         library.fluxmoe_cuda_packed_attributes.restype = ctypes.c_int
         for name in ("fluxmoe_cuda_device_info", "fluxmoe_cuda_decode", "fluxmoe_cuda_source_create",
                      "fluxmoe_cuda_source_decode", "fluxmoe_cuda_source_check", "fluxmoe_cuda_source_destroy",
-                     "fluxmoe_cuda_source_set_decoder"):
+                     "fluxmoe_cuda_source_set_decoder", "fluxmoe_cuda_source_device_bytes"):
             getattr(library, name)
     except AttributeError as exc:
         raise CudaCodecError(f"CUDA decoder {path} has an incompatible C ABI; rebuild it: {exc}") from exc
@@ -251,6 +252,9 @@ def _load_library() -> ctypes.CDLL:
     ]
     library.fluxmoe_cuda_source_set_decoder.argtypes = [ctypes.c_void_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_size_t]
     library.fluxmoe_cuda_source_set_decoder.restype = ctypes.c_int
+    library.fluxmoe_cuda_source_device_bytes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                                          ctypes.c_char_p, ctypes.c_size_t]
+    library.fluxmoe_cuda_source_device_bytes.restype = ctypes.c_int
     for name in ("fluxmoe_cuda_source_check", "fluxmoe_cuda_source_destroy"):
         getattr(library, name).argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
     for name in ("fluxmoe_cuda_source_create", "fluxmoe_cuda_source_decode",
@@ -419,12 +423,15 @@ class CudaCompressedTensor:
     'tree', 'lookup', 'tiled', 'bulk' remain explicit measurement ablations. Codes
     longer than the 10-bit table prefix use the exact trie fallback. GPU source
     byte accounting includes the tables and eight bytes of lookahead padding.
+    decoder='dfloat11' follows DFloat11's two-pass decoder (one 8-byte code
+    segment per thread); it requires exponents < 240 and codes of at most 32
+    bits, and builds its tables and segment index on the GPU when selected.
     """
 
     def __init__(self, encoded: bytes, device: int = 0, chunk_size: int = 256,
                  preparation_backend: str = "python", decoder: str = "packed", phase_recorder=None, phase_tags=None):
-        if decoder not in {"tree","lookup","tiled","bulk","buffered","vectorized","packed"}:
-            raise ValueError("decoder must be tree, lookup, tiled, bulk, buffered, vectorized or packed")
+        if decoder not in DECODERS:
+            raise ValueError("decoder must be one of " + ", ".join(DECODERS))
         if isinstance(device, bool) or not isinstance(device, int) or not 0 <= device < 2**31:
             raise ValueError("device must be a nonnegative CUDA ordinal")
         if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 1 <= chunk_size <= 65536:
@@ -490,7 +497,9 @@ class CudaCompressedTensor:
         select_started = time.perf_counter()
         with setup_span('decoder_select'):
             _native_call(self._library.fluxmoe_cuda_source_set_decoder,
-                         self._handle, {"tree":0,"lookup":1,"tiled":2,"bulk":3,"buffered":4,"vectorized":5,"packed":6}[decoder])
+                         self._handle, DECODERS[decoder])
+            _native_call(self._library.fluxmoe_cuda_source_device_bytes, self._handle, ctypes.byref(allocated))
+            self.device_bytes = allocated.value
         self.initialization_profile['decoder_select_seconds'] = time.perf_counter()-select_started
         self.initialization_profile['total_seconds'] = time.perf_counter()-started
         self.preparation_ms = (time.perf_counter() - started) * 1000

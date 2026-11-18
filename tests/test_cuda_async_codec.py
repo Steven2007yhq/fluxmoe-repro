@@ -54,7 +54,7 @@ class PersistentSourceCudaTests(unittest.TestCase):
         raw = b"\x81\x3f" * 8193
         encoded = compress_bf16(raw)
         self.assertEqual(max(encoded[32:288]), 1)
-        for mode in ["tree", "lookup", "tiled", "bulk", "buffered", "vectorized", "packed"]:
+        for mode in ["tree", "lookup", "tiled", "bulk", "buffered", "vectorized", "packed", "dfloat11"]:
             for shift in [0, 1]:
                 with self.subTest(mode=mode, shift=shift):
                     output = torch.full((8195,), 0x5a5a, dtype=torch.uint16, device="cuda")
@@ -146,7 +146,7 @@ class PersistentSourceCudaTests(unittest.TestCase):
         encoded=compress(raw)
         self.assertGreater(max(encoded[32:288]),10)
         torch=self.torch
-        for mode in ["lookup","tiled","bulk","buffered","vectorized","packed"]:
+        for mode in ["lookup","tiled","bulk","buffered","vectorized","packed","dfloat11"]:
             for chunk in [1,31,256,257]:
                 with self.subTest(mode=mode,chunk=chunk):
                     with CudaCompressedTensor(encoded,chunk_size=chunk,decoder=mode,
@@ -176,6 +176,54 @@ class PersistentSourceCudaTests(unittest.TestCase):
                 output=torch.empty(source.count,dtype=torch.uint16,device="cuda")
                 source.decode_into(output.data_ptr(),torch.cuda.current_stream().cuda_stream)
                 source.check();self.assert_words(output,raw)
+        with self.assertRaisesRegex(CudaCodecError,"code lengths <= 32"):
+            CudaCompressedTensor(encoded,chunk_size=31,decoder="dfloat11",preparation_backend="native")
+
+    def test_dfloat11_matches_patterns_below_exponent_240_and_tails(self):
+        torch=self.torch
+        from fluxmoe.fast_codec import compress
+        words=[w for w in range(65536) if (w>>7)&255<240]
+        patterns=struct.pack(f"<{len(words)}H",*words)
+        for count in [1,2,31,33,255,257,8193,65537,200001]:
+            raw=(patterns*4)[:2*count]
+            for shift in [0,1]:
+                with self.subTest(count=count,shift=shift):
+                    with CudaCompressedTensor(compress(raw),preparation_backend="native",decoder="dfloat11") as source:
+                        output=torch.full((count+17,),0x5a5a,dtype=torch.uint16,device="cuda")
+                        source.decode_into(output[shift:].data_ptr(),torch.cuda.current_stream().cuda_stream)
+                        source.check();self.assert_words(output[shift:shift+count],raw)
+                        self.assertEqual(output[shift+count:].cpu().tolist(),[0x5a5a]*(17-shift))
+        with self.assertRaisesRegex(CudaCodecError,"exponents < 240"):
+            CudaCompressedTensor(compress(struct.pack("<65536H",*range(65536))),
+                preparation_backend="native",decoder="dfloat11")
+
+    def test_dfloat11_weight_like_stream_spans_many_blocks(self):
+        torch=self.torch
+        from fluxmoe.fast_codec import compress
+        generator=torch.Generator().manual_seed(20261118)
+        weights=(torch.randn(3_000_001,generator=generator)*0.02).to(torch.bfloat16)
+        raw=weights.view(torch.uint16).numpy().tobytes()
+        stream=torch.cuda.Stream()
+        with CudaCompressedTensor(compress(raw),preparation_backend="native",decoder="dfloat11") as source:
+            self.assertGreater(source.device_bytes,0)
+            output=torch.empty(source.count,dtype=torch.uint16,device="cuda")
+            for _ in range(3):
+                source.decode_into(output.data_ptr(),stream.cuda_stream)
+            stream.synchronize();source.check();self.assert_words(output,raw)
+
+    def test_dfloat11_index_rejects_malformed_stream_and_offsets(self):
+        from fluxmoe.cuda_codec import _prepare
+        encoded=compress_bf16(b"\x81\x3f"*8193)
+        original=_prepare(encoded,256)
+        for fault in ["invalid_code","offset_past_payload","truncated_chunk"]:
+            prepared=copy.deepcopy(original)
+            if fault=="invalid_code":prepared["stream"]=b"\xff"*len(prepared["stream"])
+            elif fault=="offset_past_payload":prepared["offsets"][0]=prepared["bit_count"]+1
+            else:prepared["offsets"][-1]-=1
+            with self.subTest(fault=fault):
+                with patch("fluxmoe.cuda_codec._prepare",return_value=prepared):
+                    with self.assertRaisesRegex(CudaCodecError,"GPU Huffman validation failed while building DFloat11 index"):
+                        CudaCompressedTensor(encoded,decoder="dfloat11")
 
     def test_launch_does_not_wait_for_stream_and_event_orders_consumer(self):
         torch = self.torch

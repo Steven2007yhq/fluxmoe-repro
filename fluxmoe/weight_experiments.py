@@ -533,11 +533,12 @@ def report(analyses,benchmarks,output):
     print(f"Figures and CSV: {out}")
 
 def main():
+    from .cuda_codec import DECODERS
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="command",required=True)
     s=sub.add_parser("plan");s.add_argument("--model",choices=MODELS,required=True);s.add_argument("--layers",required=True);s.add_argument("--revision",default="main");s.add_argument("--output",required=True)
     s=sub.add_parser("fetch");s.add_argument("--plan",required=True);s.add_argument("--directory",required=True);s.add_argument("--max-download-gb",type=float,required=True)
     s=sub.add_parser("analyze");s.add_argument("--manifest",required=True);s.add_argument("--layers",required=True);s.add_argument("--output",required=True)
-    s=sub.add_parser("benchmark");s.add_argument("--manifest",required=True);s.add_argument("--output",required=True);s.add_argument("--warmup",type=int,default=10);s.add_argument("--samples",type=int,default=200);s.add_argument("--chunk-size",type=int,default=256);s.add_argument("--decoder",choices=["tree","lookup","tiled","bulk","buffered","vectorized","packed"],default="packed")
+    s=sub.add_parser("benchmark");s.add_argument("--manifest",required=True);s.add_argument("--output",required=True);s.add_argument("--warmup",type=int,default=10);s.add_argument("--samples",type=int,default=200);s.add_argument("--chunk-size",type=int,default=256);s.add_argument("--decoder",choices=list(DECODERS),default="packed")
     s=sub.add_parser("report");s.add_argument("--analysis",nargs="*",default=[]);s.add_argument("--benchmark",nargs="*",default=[]);s.add_argument("--output",required=True)
     s=sub.add_parser("merge");s.add_argument("--inputs",nargs="+",required=True);s.add_argument("--output",required=True)
     s=sub.add_parser("stream");s.add_argument("--plan",required=True);s.add_argument("--data-root",required=True);s.add_argument("--output",required=True);s.add_argument("--max-layer-download-gb",type=float,required=True);s.add_argument("--max-total-download-gb",type=float,required=True);s.add_argument("--warmup",type=int,default=20);s.add_argument("--samples",type=int,default=500);s.add_argument("--chunk-size",type=int,default=256)
