@@ -31,14 +31,13 @@ def write_json(path, value, indent=2):
 
 
 class LayerTiming:
-    """表 4 的逐层物化计时，挂在分页器的 profile 接口上。每个分页层记三类 CUDA event：发起加载时在空闲时钟流上记一个（发起时刻），
+    """表 4 的逐层物化计时，挂在分页器的 profile 接口上。每个分页层记三类 CUDA event：发起加载时在计算流上记一个（发起时刻，
+    即计算流做完第 l−2 层 MoE、或第 0、1 层所在前向开始的时刻；主机通常领先 GPU，在空闲流上记会把排队积压算进去），
     每条加载流在本层拷贝或解压前后各记一个，计算流在本层 MoE 等待加载完成之前记一个（取用时刻）。
     每层得到 LAYER_FIELDS：E2E 物化为发起到本层全部加载完成；窗口为发起到取用；CPU 卸载与解压为对应后端各流
     从最早开始到最晚完成的区间，本层没有该后端时为 None。每步结束后把已完成步的 event 换成毫秒数。"""
 
     def __init__(self):
-        import torch
-        self.clock = torch.cuda.Stream(priority=0)
         self.current = None
         self.pending = []
         self.steps = []
@@ -49,7 +48,7 @@ class LayerTiming:
     def issue(self, layer):
         import torch
         event = torch.cuda.Event(enable_timing=True)
-        event.record(self.clock)
+        event.record()
         return event
 
     def loaded(self, layer, issue, spans):
