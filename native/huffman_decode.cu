@@ -576,6 +576,9 @@ CompressedSource& source_from(void* handle) {
     return *static_cast<CompressedSource*>(handle);
 }
 
+// 查找表最多 18 张：表 0 与至多 16 张下级表，加最后一张码长表
+constexpr unsigned D11_MAX_TABLES = 18;
+
 // 从解码树建 DFloat11 的分级查找表：表 0 按码流前 8 bit 索引，值小于 240 为指数，
 // 240–255 表示接着用下一字节查表 256 − 值；最后一张表按指数给出码长。
 // 完全前缀码的每个前缀都能解出码字；只有单符号码表会有无对应码字的前缀，
@@ -625,6 +628,18 @@ std::vector<uint8_t> dfloat11_tables(const std::vector<int32_t>& left, const std
     return luts;
 }
 
+// 每个 block 先把解出的元素写进 shared memory，大小按最大的 block 元素数定
+void set_dfloat11_shared(CompressedSource& s, uint32_t largest) {
+    s.d11_shared = largest * sizeof(uint16_t);
+    int optin = 0;
+    require_cuda(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, s.device), "query shared memory limit");
+    if (s.d11_shared + sizeof(cub::BlockScan<uint32_t, D11_THREADS>::TempStorage) > static_cast<size_t>(optin))
+        throw std::invalid_argument("DFloat11 block output exceeds shared memory");
+    if (s.d11_shared > 48 * 1024)
+        require_cuda(cudaFuncSetAttribute(decode_dfloat11, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            optin - static_cast<int>(sizeof(cub::BlockScan<uint32_t, D11_THREADS>::TempStorage))), "raise DFloat11 shared memory limit");
+}
+
 // 首次选用 DFloat11 路径时在 GPU 上建索引：每段 5 bit 的 gap 与每 block 第一个元素的序号。
 // 这是生命周期边界，同步等待完成并核对错误状态。
 void build_dfloat11(CompressedSource& s) {
@@ -668,14 +683,7 @@ void build_dfloat11(CompressedSource& s) {
         if (positions[b + 1] < positions[b]) throw std::runtime_error("DFloat11 positions are not monotonic");
         largest = std::max(largest, positions[b + 1] - positions[b]);
     }
-    s.d11_shared = largest * sizeof(uint16_t);
-    int optin = 0;
-    require_cuda(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, s.device), "query shared memory limit");
-    if (s.d11_shared + sizeof(cub::BlockScan<uint32_t, D11_THREADS>::TempStorage) > static_cast<size_t>(optin))
-        throw std::invalid_argument("DFloat11 block output exceeds shared memory");
-    if (s.d11_shared > 48 * 1024)
-        require_cuda(cudaFuncSetAttribute(decode_dfloat11, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            optin - static_cast<int>(sizeof(cub::BlockScan<uint32_t, D11_THREADS>::TempStorage))), "raise DFloat11 shared memory limit");
+    set_dfloat11_shared(s, largest);
     s.d11_tables = static_cast<uint32_t>(luts.size() / 256);
     s.d11_blocks = static_cast<uint32_t>(blocks);
     s.bytes += luts.size() + (5 * groups + 1) * sizeof(uint32_t) + (blocks + 1) * sizeof(uint32_t);

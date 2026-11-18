@@ -139,8 +139,13 @@ def _find_cudart(nvcc: Path) -> Path:
 
 
 def build_cuda_library(nvcc: str | None = None, output_dir: str | Path | None = None,
-                       architecture: str | None = None, *, packed_global_fallback: bool = False) -> Path:
-    """Build the decoder and save exact command/stdout/stderr in build.log."""
+                       architecture: str | None = None, *, packed_global_fallback: bool = False,
+                       dynamic: bool = False) -> Path:
+    """Build the decoder and save exact command/stdout/stderr in build.log.
+
+    dynamic=True 构建引擎用的扩展库（huffman_dynamic.cu，含异步创建的 dfloat11 压缩源），
+    回执另记 extension_sha256 与 resources_sha256，供 paper_sources.bind_dynamic 核对。
+    """
     if type(packed_global_fallback) is not bool:
         raise ValueError("packed_global_fallback must be boolean")
     compiler = _find_nvcc(nvcc)
@@ -148,13 +153,16 @@ def build_cuda_library(nvcc: str | None = None, output_dir: str | Path | None = 
     directory = Path(output_dir) if output_dir is not None else _DEFAULT_LIBRARY.parent
     directory = directory.expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    library = directory / "libfluxmoe_huffman.so"
+    library = directory / ("libfluxmoe_dynamic.so" if dynamic else "libfluxmoe_huffman.so")
     if any(path.exists() for path in (library, library.with_suffix(".json"), directory / "build.log")):
         raise CudaCodecError("Use a fresh CUDA build directory; existing artifacts/logs are retained.")
-    source = _ROOT / "native" / "huffman_decode.cu"
+    inputs = {"source_sha256": "huffman_decode.cu"}
+    if dynamic:
+        inputs.update(extension_sha256="huffman_dynamic.cu", resources_sha256="dynamic_resources.hpp")
+    source = _ROOT / "native" / ("huffman_dynamic.cu" if dynamic else "huffman_decode.cu")
     if not source.is_file():
         raise CudaCodecError(f"CUDA source missing: {source}")
-    source_hash = _sha256(source)
+    source_hash = {field: _sha256(_ROOT / "native" / name) for field, name in inputs.items()}
     arch = architecture or os.environ.get("FLUXMOE_CUDA_ARCH", "native")
     command = [str(compiler), "-std=c++17", "-O3", "-shared", "-Xcompiler=-fPIC",
                "--cudart=none", f"-arch={arch}", "-Xptxas=-v",
@@ -176,9 +184,9 @@ def build_cuda_library(nvcc: str | None = None, output_dir: str | Path | None = 
         output.write(f"\nexit_code={result.returncode}; elapsed_s={time.time() - start:.6f}\n")
     if result.returncode:
         raise CudaCodecError(f"CUDA compilation failed (exit {result.returncode}); see {log}\n{result.stderr[-2000:]}")
-    if _sha256(source) != source_hash:
+    if {field: _sha256(_ROOT / "native" / name) for field, name in inputs.items()} != source_hash:
         raise CudaCodecError("CUDA source changed during compilation; rebuild before loading this artifact.")
-    metadata = {"source": str(source), "source_sha256": source_hash,
+    metadata = {"source": str(source), **source_hash,
                 "artifact_sha256": _sha256(library),
                 "nvcc": str(compiler), "cudart": str(runtime),
                 "architecture": arch, "command": command, "build_log": str(log),

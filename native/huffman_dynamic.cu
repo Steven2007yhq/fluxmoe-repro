@@ -8,56 +8,49 @@ using PaperSourceResources=PaperResources<CompressedSource>;
 std::map<CompressedSource*,std::unique_ptr<PaperSourceResources>> paper_uploads;
 std::mutex paper_resources_mutex;
 }
+// 引擎只用 dfloat11 路径：只上传符号尾数、码流、查找表、每段 gap、每 block 起点与错误标志，
+// 不上传 packed 用的 chunk 偏移、解码树与前缀表。查找表在主机上由解码树生成，按最大张数分配，
+// 使显存字节只取决于元素数与码流长度。gaps 与 positions 由 CPU 解码时生成（fast_codec.prepare）。
 extern "C" int fluxmoe_dynamic_source_create(
- int device,const uint8_t* host_sm,const uint8_t* host_stream,
- uint64_t count,uint64_t bit_count,const uint64_t* host_offsets,uint64_t chunks,uint32_t chunk_size,
+ int device,const uint8_t* host_sm,const uint8_t* host_stream,uint64_t count,uint64_t bit_count,
+ const uint32_t* host_gaps,const uint32_t* host_positions,uint32_t largest,
  const int32_t* host_left,const int32_t* host_right,const int32_t* host_symbols,uint32_t nodes,
  size_t stream_pointer,void** output,size_t* device_bytes,char* error,size_t error_size) {
  if(output)*output=nullptr;
  return guarded_source(error,error_size,[&]{
-  if(!output||!device_bytes||!count||!nodes||nodes>512||!chunk_size||!host_sm||!host_stream||!host_offsets||!host_left||!host_right||!host_symbols||
-     count>SIZE_MAX/2||bit_count>UINT64_MAX-7||chunks!=count/chunk_size+(count%chunk_size!=0)||host_symbols[0]>=0)
+  if(!output||!device_bytes||!count||count>=UINT32_MAX||!nodes||nodes>512||!host_sm||!host_stream||!host_gaps||!host_positions||
+     !host_left||!host_right||!host_symbols||bit_count>UINT64_MAX-7||host_symbols[0]>=0)
    throw std::invalid_argument("invalid async compressed source");
   for(uint32_t n=0;n<nodes;++n) if(host_symbols[n]<-1||host_symbols[n]>255||host_left[n]<-1||host_right[n]<-1||host_left[n]>=static_cast<int32_t>(nodes)||host_right[n]>=static_cast<int32_t>(nodes))
    throw std::invalid_argument("invalid async prefix tree");
-  DeviceScope scope(device);auto source=std::make_unique<CompressedSource>(device,count,bit_count,chunks,chunk_size,nodes);
+  const size_t payload_bytes=(bit_count+7)/8;
+  const uint64_t blocks=((payload_bytes+7)/8+D11_THREADS-1)/D11_THREADS;
+  // kernel 按 positions 定位每个 block 的输出并写 shared memory，先核对它与 largest 一致
+  uint32_t widest=0;
+  for(uint64_t b=0;b<blocks;++b){
+   if(host_positions[b+1]<host_positions[b])throw std::invalid_argument("DFloat11 positions are not monotonic");
+   widest=std::max(widest,host_positions[b+1]-host_positions[b]);
+  }
+  if(host_positions[0]!=0||host_positions[blocks]!=count||widest!=largest)throw std::invalid_argument("invalid DFloat11 block positions");
+  uint32_t bad=0;
+  const std::vector<uint8_t> luts=dfloat11_tables(std::vector<int32_t>(host_left,host_left+nodes),
+   std::vector<int32_t>(host_right,host_right+nodes),std::vector<int32_t>(host_symbols,host_symbols+nodes),bad);
+  DeviceScope scope(device);auto source=std::make_unique<CompressedSource>(device,count,bit_count,0,0,nodes);
+  set_dfloat11_shared(*source,largest);
   auto resource=std::make_unique<PaperSourceResources>(source.get(),reinterpret_cast<cudaStream_t>(stream_pointer));
   auto upload=[&](auto*& destination,const auto* host,size_t length){resource->upload(destination,host,length);};
   try {
-   upload(source->sm,host_sm,count);size_t payload_bytes=(bit_count+7)/8;
+   upload(source->sm,host_sm,count);
    resource->allocate(source->stream,payload_bytes+8);
    resource->copy(source->stream,host_stream,payload_bytes);
    require_cuda(cudaMemsetAsync(source->stream+payload_bytes,0,8,resource->stream),"pad async bitstream");
-   upload(source->offsets,host_offsets,chunks+1);upload(source->left,host_left,nodes);upload(source->right,host_right,nodes);upload(source->symbols,host_symbols,nodes);
-        std::vector<uint32_t> table(LOOK_SIZE, UINT32_MAX);
-        for (unsigned prefix = 0; prefix < LOOK_SIZE; ++prefix) {
-            int node = 0; unsigned depth = 0;
-            while (node >= 0 && static_cast<unsigned>(node) < nodes && host_symbols[node] < 0 && depth < LOOK_BITS) {
-                node = ((prefix >> (LOOK_BITS - 1 - depth)) & 1) ? host_right[node] : host_left[node];
-                ++depth;
-            }
-            if (node >= 0 && static_cast<unsigned>(node) < nodes)
-                table[prefix] = host_symbols[node] >= 0 ? (host_symbols[node] << 8) | depth : node << 8;
-        }
-        upload(source->lookup, table.data(), table.size());
-        std::vector<uint64_t> bulk(LOOK_SIZE,0);
-        for (unsigned prefix = 0; prefix < LOOK_SIZE; ++prefix) {
-            unsigned position = 0;
-            for (unsigned item = 0; item < 4; ++item) {
-                int node = 0; unsigned depth = 0;
-                while (node >= 0 && static_cast<unsigned>(node) < nodes && host_symbols[node] < 0 && position + depth < LOOK_BITS) {
-                    node = ((prefix >> (LOOK_BITS - 1 - position - depth)) & 1) ? host_right[node] : host_left[node];
-                    ++depth;
-                }
-                if (node < 0 || static_cast<unsigned>(node) >= nodes || host_symbols[node] < 0) break;
-                bulk[prefix] |= static_cast<uint64_t>(host_symbols[node]) << (8 * item);
-                bulk[prefix] |= static_cast<uint64_t>(depth) << (32 + 8 * item);
-                position += depth;
-            }
-        }
-        upload(source->bulk_lookup, bulk.data(), bulk.size());
-        const int zero = 0;
-        upload(source->failed, &zero, 1);
+   resource->allocate(source->d11_luts,D11_MAX_TABLES*256);
+   resource->copy(source->d11_luts,luts.data(),luts.size());
+   upload(source->d11_gaps,host_gaps,80*blocks+1);
+   upload(source->d11_positions,host_positions,blocks+1);
+   const int zero=0;
+   upload(source->failed,&zero,1);
+   source->d11_tables=static_cast<uint32_t>(luts.size()/256);source->d11_blocks=static_cast<uint32_t>(blocks);source->d11_bad=bad;source->decoder=7;
    resource->finish();*device_bytes=source->bytes;
    std::lock_guard<std::mutex> lock(paper_resources_mutex);
    paper_uploads.emplace(source.get(),std::move(resource));*output=source.release();

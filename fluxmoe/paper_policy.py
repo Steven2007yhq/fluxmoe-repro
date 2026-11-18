@@ -16,8 +16,12 @@ LAYER_RAW=4*sum(RAW.values())
 def key_text(key):return f'{key.layer}:{key.expert}:{key.projection}'
 def text_key(value):
  l,e,p=value.split(':');return TensorKey(int(l),int(e),p)
-def native_bytes(container_bytes,count,nodes=512,chunk=256):
- return container_bytes-288+8+((count+chunk-1)//chunk+1)*8+nodes*12+1024*12+4
+def native_bytes(container_bytes,count):
+ """dfloat11 压缩源的显存字节（native/huffman_dynamic.cu 的分配）：符号尾数、码流加 8 字节填充、
+ 18 张查找表、每 64 bit 码流段 5 bit 的 gap（每 512 段一个 block，占 80 个字，另加 1 个填充字）、
+ 每 block 起点加末项、错误标志。FMBF 容器为 288 字节头部、符号尾数与码流。"""
+ payload=container_bytes-288-count;blocks=((payload+7)//8+511)//512
+ return count+payload+8+18*256+4*(80*blocks+1)+4*(blocks+1)+4
 
 @dataclass(frozen=True)
 class Budget:
@@ -55,7 +59,7 @@ def specs_from_manifest(manifest,rank,exact=True):
   require(k.layer in wanted and k.expert in range(4)and k not in out,'unknown/duplicate tensor')
   require(row['raw_bytes']==RAW[k.projection],'unsharded EP expert required')
   if exact:require(row['exact']is True,'complete exact512-source metadata required before target planning')
-  out[k]=TensorSpec(k,row['raw_bytes'],row['device_bytes'])
+  out[k]=TensorSpec(k,row['raw_bytes'],native_bytes(row['container_bytes'],row['raw_bytes']//2))
  require(len(out)==128,'all128projection sources/rank required, including old CPU-backed tensors');return out
 
 def initial_plan(specs,budget,bandwidth=None):

@@ -57,7 +57,7 @@ def _library():
     lib = ctypes.CDLL(str(LIBRARY))
     ptr = ctypes.c_void_p; u64 = ctypes.c_uint64; u32 = ctypes.c_uint32
     lib.fluxmoe_cpu_pack.argtypes = [ptr,u64,ptr,ptr,ptr,ptr,u64]
-    lib.fluxmoe_cpu_unpack.argtypes = [ptr,ptr,u64,u64,ptr,ptr,ptr,u32,u32,ptr,ptr,ptr]
+    lib.fluxmoe_cpu_unpack.argtypes = [ptr,ptr,u64,u64,ptr,ptr,ptr,u32,u32,ptr,ptr,ptr,ptr,ptr]
     lib.fluxmoe_cpu_pack.restype = lib.fluxmoe_cpu_unpack.restype = ctypes.c_int
     _CACHE = (hashes,lib)
     return lib
@@ -127,17 +127,23 @@ def prepare(encoded,chunk_size=256):
     output = np.empty(n,dtype=np.uint16)
     offsets = np.empty((n+chunk_size-1)//chunk_size+1,dtype=np.uint64)
     seen = np.zeros(256,dtype=np.uint8)
+    # dfloat11 索引：每 64 bit 码流段一个 5 bit gap（每 block 512 段占 80 个字，另加 1 个填充字），每 block 一个起点
+    blocks = (((bits+7)//8+7)//8+511)//512
+    gaps = np.zeros(80*blocks+1,dtype=np.uint32)
+    positions = np.zeros(blocks+1,dtype=np.uint32); positions[-1] = n
     sm_array = np.frombuffer(sm,dtype=np.uint8); stream_array = np.frombuffer(stream,dtype=np.uint8)
     status = _library().fluxmoe_cpu_unpack(sm_array.ctypes.data,stream_array.ctypes.data,n,bits,
         *(a.ctypes.data for a in arrays),len(symbols),chunk_size,
-        output.ctypes.data,offsets.ctypes.data,seen.ctypes.data)
+        output.ctypes.data,offsets.ctypes.data,seen.ctypes.data,gaps.ctypes.data,positions.ctypes.data)
     if status:
         raise ValueError(f"FMBF native decoding error {status}")
     reference = output.tobytes()
     if zlib.crc32(reference)!=raw_crc or set(np.flatnonzero(seen))!=set(codes):
         raise ValueError(f"FMBF decoded contents/CRC/codebook mismatch (native status {status})")
     return {"reference":reference,"count":n,"bit_count":bits,"sign_mantissa":sm,
-        "stream":stream,"offsets":offsets.tolist(),"left":left,"right":right,"symbols":symbols}
+        "stream":stream,"offsets":offsets.tolist(),"left":left,"right":right,"symbols":symbols,
+        "dfloat11_gaps":gaps,"dfloat11_positions":positions,
+        "dfloat11_largest":int(np.diff(positions.astype(np.int64)).max(initial=0))}
 
 if __name__ == "__main__":
     import argparse

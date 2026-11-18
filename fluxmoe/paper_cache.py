@@ -5,14 +5,14 @@ from pathlib import Path
 import struct
 import time
 from .hybrid_contract import *
-from .paper_policy import RAW,native_bytes
+from .paper_policy import RAW
 from .ep2_oracle import RawOracle
 
 def entry(rank,layer,e,projection,container_bytes,raw_sha,container_sha,filename,exact,nodes=512):
  raw=RAW[projection]
  return dict(global_rank=rank,global_layer=layer,local_expert=e,global_expert=rank%2*4+e,projection=projection,
   raw_bytes=raw,raw_sha256=raw_sha,container_bytes=container_bytes,container_sha256=container_sha,
-  filename=str(filename)if filename else None,device_bytes=native_bytes(container_bytes,raw//2,nodes),nodes=nodes,exact=exact)
+  filename=str(filename)if filename else None,nodes=nodes,exact=exact)
 
 def preview(old):
  require(old['revision']==REVISION and old['status']=='completed','fixed existing real bulk manifest required')

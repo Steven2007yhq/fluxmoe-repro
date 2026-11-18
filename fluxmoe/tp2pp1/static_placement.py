@@ -105,17 +105,13 @@ def _rows(rows, exact):
         key = (r, l, e, p)
         need(key not in seen, 'duplicate projection row')
         seen.add(key)
-        need(row['raw_bytes'] == RAW[p] and type(row['device_bytes']) is int
-             and row['device_bytes'] > 0, 'invalid exact source byte accounting')
+        need(row['raw_bytes'] == RAW[p], 'invalid exact source byte accounting')
         if exact:
-            policy, _, _ = _policy()
             need(row['exact'] is True and row['global_expert'] == r % 2 * 4 + e,
                  'exact source/global expert identity differs')
             need(type(row['nodes']) is int and 1 <= row['nodes'] <= 512
                  and type(row['container_bytes']) is int and row['container_bytes'] > 288,
                  'invalid native container metadata')
-            need(row['device_bytes'] == policy.native_bytes(row['container_bytes'], RAW[p] // 2, row['nodes']),
-                 'native requested allocation differs from source metadata')
             need(all(isinstance(row[k], str) and re.fullmatch('[0-9a-f]{64}', row[k])
                      for k in ('raw_sha256', 'container_sha256')), 'source hash identity missing')
             need(isinstance(row['filename'], str) and Path(row['filename']).is_absolute(),
@@ -139,7 +135,7 @@ def _compute(rows, arm, *, exact, manifest_sha, source_identity, gpu_total_bytes
     for rank in range(4):
         specs = {policy.TensorKey(row['global_layer'], row['local_expert'], row['projection']):
                  policy.TensorSpec(policy.TensorKey(row['global_layer'], row['local_expert'], row['projection']),
-                                   row['raw_bytes'], row['device_bytes'])
+                                   row['raw_bytes'], policy.native_bytes(row['container_bytes'], row['raw_bytes'] // 2))
                  for row in rows if row['global_rank'] == rank}
         cpu = {key for key in specs if cpu_key(arm, rank, key.layer, key.expert, key.projection)}
         budget = policy.Budget(int(gpu_total_bytes * .9), rank_weights(rank)['dense_BF16_bytes'],

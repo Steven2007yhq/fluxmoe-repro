@@ -3,7 +3,7 @@ from dataclasses import asdict
 import hashlib,json
 from pathlib import Path
 from fluxmoe.tp2pp1.pp1_contract import SOURCE,REVISION,rank_spec,rank_weights,require
-from fluxmoe.tp2pp1.pp1_policy import RAW,Budget,TensorKey,TensorSpec,ResidencyState,encode_state,key_text
+from fluxmoe.tp2pp1.pp1_policy import RAW,Budget,TensorKey,TensorSpec,ResidencyState,encode_state,key_text,native_bytes
 CACHE_SHA='52ba964e6f94a18215bcb59f957bd47cf868f5e3ddf1c5bf855cea9ce94a0325'
 GPU_TOTAL=47699722240
 KV_BYTES=34*2**20
@@ -44,7 +44,7 @@ def expected(rank,arm='B'):
 def _compute(rows,arm,*,exact):
  rows=remap_rows(rows,exact=exact);ranks={}
  for rank in (0,1):
-  specs={TensorKey(r['global_layer'],r['local_expert'],r['projection']):TensorSpec(TensorKey(r['global_layer'],r['local_expert'],r['projection']),r['raw_bytes'],r['device_bytes'])for r in rows if r['global_rank']==rank}
+  specs={TensorKey(r['global_layer'],r['local_expert'],r['projection']):TensorSpec(TensorKey(r['global_layer'],r['local_expert'],r['projection']),r['raw_bytes'],native_bytes(r['container_bytes'],r['raw_bytes']//2))for r in rows if r['global_rank']==rank}
   require(len(specs)==256,'complete256 projection sources per rank required')
   cpu=set(cpu_keys(rank,arm));work=expected(rank,arm)
   budget=Budget(int(GPU_TOTAL*.9),rank_weights(rank)['dense_BF16_bytes'],KV_BYTES,2*2**30,cpu_cap=CPU_CAP_BYTES)

@@ -44,6 +44,7 @@ template<class Source> struct PaperRetirement {
    paper_check(cudaHostAlloc(reinterpret_cast<void**>(&error_flag),sizeof(int),cudaHostAllocPortable),"pin sticky error output");
    paper_check(cudaMemcpyAsync(error_flag,source->failed,sizeof(int),cudaMemcpyDeviceToHost,stream),"read final sticky error");
    release(source->sm);release(source->stream);release(source->offsets);release(source->left);release(source->right);release(source->symbols);release(source->lookup);release(source->bulk_lookup);release(source->failed);
+   release(source->d11_luts);release(source->d11_gaps);release(source->d11_positions);
    paper_check(cudaEventCreateWithFlags(&done,cudaEventDisableTiming),"create retirement completion");paper_check(cudaEventRecord(done,stream),"record retirement completion");owns=true;
   }catch(...){source->poisoned=true;cudaStreamSynchronize(stream);throw;}
  }
