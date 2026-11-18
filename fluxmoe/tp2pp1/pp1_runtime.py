@@ -22,6 +22,7 @@ class Profiles:
   if self.clock_stream is None:self.clock_stream=torch.cuda.Stream(device=self.pager.device,priority=0)
   event=torch.cuda.Event(enable_timing=True);event.record(self.clock_stream);return event
  def loaded(self,layer,issue,spans):self.current['loads'][layer]=(issue,list(spans))
+ def use(self,layer,stream):pass
  def end(self,failed=False):
   import torch
   if self.current is None:return
@@ -30,14 +31,14 @@ class Profiles:
  def collect(self):
   ready=[];waiting=[]
   for p in self.pending:
-   if not p['end'].query()or any(not issued.query()or any(not e.query()for _,e in spans)for issued,spans in p['loads'].values()):waiting.append(p);continue
+   if not p['end'].query()or any(not issued.query()or any(not e.query()for *_,e in spans)for issued,spans in p['loads'].values()):waiting.append(p);continue
    require(not p['failed'],'failed forward cannot be a controller profile')
    loads={};service={}
    for local,l in enumerate(self.pager.spec['layers']):
     if l in p['resident_layers']:loads[l]=0.;service[l]=0.;continue
     require(local in p['loads'],'pageable layer materialization profile missing');issued,spans=p['loads'][local]
-    require(spans and issued.query(),'load issue timestamp incomplete');loads[l]=max(issued.elapsed_time(e)for _,e in spans)
-    service[l]=max(start.elapsed_time(e)for start,e in spans)
+    require(spans and issued.query(),'load issue timestamp incomplete');loads[l]=max(issued.elapsed_time(e)for *_,e in spans)
+    service[l]=max(start.elapsed_time(e)for *_,start,e in spans)
    row={k:v for k,v in p.items()if k not in('start','end','loads')};row.update(forward_ms=p['start'].elapsed_time(p['end']),load_layer_ms=loads,backend_service_ms_excluding_WAR=service,profiles_complete=True)
    require(math.isfinite(row['forward_ms'])and row['forward_ms']>0 and all(math.isfinite(v)and v>=0 for v in loads.values()),'invalid completed GPU profile')
    require(len(self.complete)<10000,'completed profile log cap reached')
@@ -114,18 +115,21 @@ class PaperController(Controller):
   from fluxmoe.phase_journal import Journal
   self.runtime_journal=Journal(Path(os.environ['FLUXMOE_PHASE_JOURNAL_DIR'])/f'paper-runtime-rank{pager.rank}-pid{os.getpid()}.jsonl',global_rank=pager.rank,phase='runtime_controller')
   pager.journal=self.runtime_journal
-  self.manager=Manager(pager);self.bridge=None;super().__init__(model,mode,report,adapter,pager)
+  self.manager=Manager(pager);self.bridge=None;self.layer_profile=None;super().__init__(model,mode,report,adapter,pager)
  def before(self,module,args,kwargs):
   real=self.bridge.current if self.bridge else None
   if real:
    with self.runtime_journal.span('completed_profiles_collect_decide_prepare_publish',scheduler_sequence=real['sequence']):self.manager.boundary(real)
    self.manager.profile.begin(real);self.pager.profile=self.manager.profile
+  elif self.layer_profile is not None:self.layer_profile.begin();self.pager.profile=self.layer_profile  # 无调度器信号时的逐层计时
   else:self.pager.profile=None
   try:super().before(module,args,kwargs)
   except BaseException:self.manager.profile.end(True);self.pager.profile=None;raise
  def after(self,module,args,kwargs,output):
   try:super().after(module,args,kwargs,output)
-  finally:self.manager.profile.end(output is None);self.pager.profile=None
+  finally:
+   if self.layer_profile is not None and self.pager.profile is self.layer_profile:self.layer_profile.end()
+   self.manager.profile.end(output is None);self.pager.profile=None
  def status(self,include_trace=False):
   self.manager.profile.collect()
   result=super().status(include_trace);result['paper_policy']=self.manager.proposal();return result

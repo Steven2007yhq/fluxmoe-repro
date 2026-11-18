@@ -4,7 +4,9 @@
 host 池，不装数值采集、KV 见证、调度器信号与每步日志。保留的测量：
 - 图 5：前端按主机单调时钟记录共同放行时刻与每个请求的首 token、末 token、完成时刻；
 - 图 6(b)：每个 rank 在每次根 forward 前后各记一个 CUDA event（不同步，结束 fence 后再读），
-  前端按调度结果记录每步调度的请求数与其中的解码请求数。
+  前端按调度结果记录每步调度的请求数与其中的解码请求数；
+- 表 4（`--layer-timing`）：每个分页层在发起加载、各加载流拷贝或解压前后、计算流取用专家权重之前记 CUDA event，
+  得到每层的 CPU 卸载与解压耗时、E2E 物化、无 stall 窗口和 stall。
 每次运行先用同一批 prompt（另一组请求 ID 与 cache_salt）各生成 32 token 预热，排空并双 rank fence 后再放行计时请求。
 """
 import argparse
@@ -13,17 +15,78 @@ import json
 import math
 import os
 from pathlib import Path
+from statistics import fmean, pstdev
 import subprocess
 import sys
 import time
 
 WARMUP_TOKENS = 32
+LAYER_FIELDS = ("e2e_ms", "window_ms", "cpu_ms", "decompress_ms")
 
 
-def write_json(path, value):
+def write_json(path, value, indent=2):
     with Path(path).open("x", encoding="utf-8") as stream:
-        json.dump(value, stream, indent=2, allow_nan=False)
+        json.dump(value, stream, indent=indent, allow_nan=False)
         stream.write("\n")
+
+
+class LayerTiming:
+    """表 4 的逐层物化计时，挂在分页器的 profile 接口上。每个分页层记三类 CUDA event：发起加载时在空闲时钟流上记一个（发起时刻），
+    每条加载流在本层拷贝或解压前后各记一个，计算流在本层 MoE 等待加载完成之前记一个（取用时刻）。
+    每层得到 LAYER_FIELDS：E2E 物化为发起到本层全部加载完成；窗口为发起到取用；CPU 卸载与解压为对应后端各流
+    从最早开始到最晚完成的区间，本层没有该后端时为 None。每步结束后把已完成步的 event 换成毫秒数。"""
+
+    def __init__(self):
+        import torch
+        self.clock = torch.cuda.Stream(priority=0)
+        self.current = None
+        self.pending = []
+        self.steps = []
+
+    def begin(self):
+        self.current = dict(loads={}, use={})
+
+    def issue(self, layer):
+        import torch
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(self.clock)
+        return event
+
+    def loaded(self, layer, issue, spans):
+        self.current["loads"][layer] = (issue, spans)
+
+    def use(self, layer, stream):
+        import torch
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(stream)
+        self.current["use"][layer] = event
+
+    def end(self):
+        self.pending.append(self.current)
+        self.current = None
+        self.collect()
+
+    def collect(self):
+        while self.pending and all(event.query() for event in self._events(self.pending[0])):
+            step = self.pending.pop(0)
+            rows = []
+            for layer in sorted(step["loads"]):
+                issue, spans = step["loads"][layer]
+                row = [max(issue.elapsed_time(done) for *_, done in spans), issue.elapsed_time(step["use"][layer])]
+                for backend in ("cpu", "compressed"):
+                    own = [(issue.elapsed_time(start), issue.elapsed_time(done)) for _, b, start, done in spans if b == backend]
+                    row.append(max(d for _, d in own) - min(s for s, _ in own) if own else None)
+                rows.append([None if value is None else round(value, 4) for value in row])
+            self.steps.append(rows)
+
+    @staticmethod
+    def _events(step):
+        for issue, spans in step["loads"].values():
+            yield issue
+            for *_, start, done in spans:
+                yield start
+                yield done
+        yield from step["use"].values()
 
 
 def timing_install(worker):
@@ -52,12 +115,14 @@ def timing_install(worker):
     return dict(rank=worker._timing["rank"], device=torch.cuda.current_device())
 
 
-def timing_begin(worker):
+def timing_begin(worker, layers=False):
     import torch
     torch.cuda.synchronize()
     timing = worker._timing
     timing["state"].update(active=True, events=[])
-    timing["counters"] = dict(worker.model_runner.model._fluxmoe_controller.pager.counters)
+    controller = worker.model_runner.model._fluxmoe_controller
+    timing["counters"] = dict(controller.pager.counters)
+    controller.layer_profile = LayerTiming() if layers else None
     return timing["rank"]
 
 
@@ -68,11 +133,15 @@ def timing_end(worker):
     timing = worker._timing
     state = timing["state"]
     state["active"] = False
-    pager = worker.model_runner.model._fluxmoe_controller.pager
+    controller = worker.model_runner.model._fluxmoe_controller
+    recorder, controller.layer_profile = controller.layer_profile, None
+    if recorder is not None:
+        recorder.collect()
+    pager = controller.pager
     counters = {key: value - timing["counters"][key] for key, value in pager.counters.items()}
     forward_ms = [start.elapsed_time(end) for start, end in state["events"]]
     return dict(rank=timing["rank"], forward_ms=forward_ms, pager_counters=counters, memory=timing_memory(worker),
-                host_numa_bytes=placement())
+                host_numa_bytes=placement(), layers=None if recorder is None else recorder.steps)
 
 
 def timing_reset_peak(worker):
@@ -156,6 +225,36 @@ def summarize(results, steps, ranks, fenced_ns):
     )
 
 
+def summarize_layers(steps, layers):
+    """表 4 口径，只取纯解码步：每层 CPU 卸载、解压、E2E 物化、窗口与 stall（max(0, E2E − 窗口)）的均值、标准差与样本数，
+    以及每步各层 stall 之和。E2E 与窗口按层的后端组成分组（只走 CPU、只走压缩、两者都有）。按 rank 分别统计，再合并两 rank。"""
+    decode = [i for i, row in enumerate(steps) if row["decode_requests"] == row["requests"]]
+
+    def stat(values):
+        return dict(mean=fmean(values), std=pstdev(values), n=len(values)) if values else None
+
+    def kind(row):
+        return {(True, True): "mixed", (True, False): "cpu", (False, True): "compressed"}[(row[2] is not None, row[3] is not None)]
+
+    def stall(row):
+        return max(0.0, row[0] - row[1])
+
+    def table(per_step):
+        rows = [row for step in per_step for row in step]
+        kinds = sorted({kind(row) for row in rows})
+        return dict(
+            cpu_ms=stat([row[2] for row in rows if row[2] is not None]),
+            decompress_ms=stat([row[3] for row in rows if row[3] is not None]),
+            e2e_ms={k: stat([row[0] for row in rows if kind(row) == k]) for k in kinds},
+            window_ms={k: stat([row[1] for row in rows if kind(row) == k]) for k in kinds},
+            stall_ms=stat([stall(row) for row in rows]),
+            step_stall_ms=stat([sum(stall(row) for row in step) for step in per_step]))
+
+    ranks = [[rank[i] for i in decode] for rank in layers]
+    return dict(**{f"rank{r}": table(per_step) for r, per_step in enumerate(ranks)},
+                both=table([step for per_step in ranks for step in per_step]))
+
+
 def probe_memory(llm, core, engine, workload, run_id, output):
     """显存探测：一步调度满 max_num_batched_tokens 个 prefill token，记录这一步前后每个 rank 的峰值占用。"""
     from vllm import SamplingParams
@@ -176,7 +275,7 @@ def probe_memory(llm, core, engine, workload, run_id, output):
     write_json(output / "probe.json", dict(prompt_lengths=lengths, steps=steps, memory=memory))
 
 
-def run_engine(arm, inputs, output, run_id, probe=False):
+def run_engine(arm, inputs, output, run_id, probe=False, layer_timing=False):
     from vllm import LLM, SamplingParams
     from vllm.sampling_params import RequestOutputKind
     from fluxmoe.tp2pp1 import pp1_long_driver as driver
@@ -211,7 +310,7 @@ def run_engine(arm, inputs, output, run_id, probe=False):
         if probe:
             probe_memory(llm, core, engine, workload, run_id, output)
             return
-        llm.collective_rpc(timing_begin)
+        llm.collective_rpc(timing_begin, kwargs=dict(layers=layer_timing))
         warmed = time.monotonic_ns()
 
         steps = []
@@ -227,14 +326,19 @@ def run_engine(arm, inputs, output, run_id, probe=False):
         ranks = sorted(llm.collective_rpc(timing_end), key=lambda row: row["rank"])
         fenced = time.monotonic_ns()
         restore()
+        layers = [rank.pop("layers") for rank in ranks]
         driver.require(all(len(rank["forward_ms"]) == len(steps) for rank in ranks),
                        "root forward events do not match nonempty scheduler steps")
         summary = summarize(results, steps, ranks, fenced)
         write_json(output / "requests.json", results)
         write_json(output / "steps.json", dict(steps=steps, ranks=ranks))
+        if layer_timing:
+            driver.require(all(len(rank) == len(steps) for rank in layers), "layer timings do not match nonempty scheduler steps")
+            write_json(output / "layers.json", dict(fields=LAYER_FIELDS, ranks=layers), indent=None)
+            summary["layer_materialization"] = summarize_layers(steps, layers)
         write_json(output / "result.json", dict(
             status="completed", arm=arm, run_id=run_id, installed=installed, drain_steps=drain_steps,
-            load_seconds=(loaded - started) / 1e9, warmup_seconds=(warmed - loaded) / 1e9,
+            layer_timing=layer_timing, load_seconds=(loaded - started) / 1e9, warmup_seconds=(warmed - loaded) / 1e9,
             host_numa_bytes=[rank["host_numa_bytes"] for rank in ranks],
             request_tokens_sha256={row["external_id"].rsplit(".", 1)[1]: sha256(json.dumps(row["token_ids"]).encode()).hexdigest()
                                    for row in results["requests"]},
@@ -252,10 +356,11 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--engine", action="store_true")
     parser.add_argument("--probe", action="store_true", help="只做显存探测，不跑计时请求")
+    parser.add_argument("--layer-timing", action="store_true", help="计时请求期间加记表 4 的逐层物化 event")
     args = parser.parse_args()
     output = args.output.resolve()
     if args.engine:
-        run_engine(args.arm, args.inputs, output, args.run_id, args.probe)
+        run_engine(args.arm, args.inputs, output, args.run_id, args.probe, args.layer_timing)
         return
     from fluxmoe.tp2pp1 import pp1_long_driver as driver
 
@@ -277,7 +382,8 @@ def main():
         (output / "method" / name).mkdir(parents=True)
     write_json(output / "launch.json", dict(versions=versions, point_sha256=point_sha256, env_overrides=environment))
     argv = [sys.executable, "-B", "-m", "fluxmoe.tp2pp1.timing", "--engine", "--arm", args.arm, "--inputs", str(inputs),
-            "--checkpoint", args.checkpoint, "--output", str(output), "--run-id", args.run_id, *(["--probe"] if args.probe else [])]
+            "--checkpoint", args.checkpoint, "--output", str(output), "--run-id", args.run_id, *(["--probe"] if args.probe else []),
+            *(["--layer-timing"] if args.layer_timing else [])]
     code = subprocess.call(argv, env={**os.environ, **environment})
     sys.exit(code)
 

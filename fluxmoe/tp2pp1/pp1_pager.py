@@ -101,11 +101,14 @@ class MixedPager(HybridCudaMoEPager):
       else:self._sources[key].decode_into(target.data_ptr(),stream.cuda_stream,RAW[p]);self._counters['decode_launches']+=1
      done.record(stream)
     ready.append(done)
-    if start is not None:load_spans.append((start,done))
+    if start is not None:load_spans.append((p,b,start,done))
     for key in keys:
      if b=='cpu':self._last_host_read.setdefault(key,[]).append(done)
   self._ready[layer]=ready
   if self.profile:self.profile.loaded(layer,issue,load_spans)
+ def acquire(self,layer,compute_stream=None):
+  if self.profile:self.profile.use(layer,self._stream(compute_stream))  # 计算流到达本层、等待加载之前的时刻
+  return super().acquire(layer,compute_stream)
  def release(self,layer,compute_stream=None):
   if self.spec['layers'][layer]not in self.residents:return super().release(layer,compute_stream)
   stream=self._stream(compute_stream)
