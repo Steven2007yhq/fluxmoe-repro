@@ -596,3 +596,36 @@ Steven2007yhq/fluxmoe-repro
   B 的 CPU 卸载是 rank 0 拷 expert 0 的 gate_up（224 MiB）、rank 1 拷 expert 0 的 down（112 MiB），合 24.0 与 23.3 GB/s；E2E 约等于较慢的解压，始终短于窗口，只有 rank 0 的第 31 层偶有 stall（每步均值 0.14 ms）。H 的 stall 全在 CPU 层 28–31，每层均值 76.1、19.1、76.2、19.0 ms。CPU 层 gate_up、down 各一条流，相邻两个 CPU 层的拷贝同时在途：第 28、29 层共 2.82 GB 从第 26 层释放起约 105 ms 拷完（第 29 层 E2E 103.0 ms 加第 28 层窗口 3.4 ms，减去第 28 层 attention），合约 26.7 GB/s，与带宽测试中两卡同时拷贝的值相同；单层 CPU 卸载区间为 70.4 或 88.1 ms，取决于两条流与相邻层拷贝的交错。H 第 28 层的窗口（第 27 层 attention 与 MoE 加第 28 层 attention）只有 3.4 ms，而压缩层同样跨度的窗口约 22.8 ms：这一段没有并发的解压。B 每层 12.15 ms，约等于解压 10.11 ms 加 2 ms。
 
 - 记录：`results/timing-first-point/layer-r2.ujOjj2XM/fetch.mulFfCi7/`，逐层逐步数据在各槽的 `layers.json`
+
+### H33 按 DFloat11 算法改写的解码路径：A40 验证与表 3 全 64 case 矩阵
+
+- 时间与机器：2026-11-18 07:10–12:04 UTC，服务器 A40（UUID `e81a0988`，即 H13 用的同一张卡，当前编号 1），助手经 SSH 执行。
+- 模型与数据：完整 Mixtral checkpoint（revision `eba92302a2861cdc0098cc54bc9f17cb2c47eb61`），manifest `/home/bks-agent/fluxmoe-data/mixtral-full-offline-eba92302.2jipyb54/download_manifest.json`。case 定义同 H13：32 层 × 逻辑 EP2 共 64 个 case，每 case 解码 7 个投影。
+- 内容与方法：论文的解压 kernel 引自 DFloat11（Zhang et al., 2025），其 CUDA kernel 公开（Apache-2.0）。新增 `decoder=dfloat11`，按该 kernel 的两遍算法改写：码流按 8 字节分段，每线程一段；每段用 5 bit 的 gap 记段内第一个码的起点，每个 512 线程的 block 记它的第一个元素序号。第一遍数出段内的码字个数，用 CUB 块内前缀和得到各线程的输出位置；第二遍解码写入 shared memory，再整块合并写回。查表用 DFloat11 的分级 8 bit 表（值 240–255 表示用下一字节查下一级表），最后一张表按指数给出码长，一个码最多查 4 次表。索引在首次选用该解码器时由 GPU kernel 按现有 chunk 偏移和 10 bit 前缀表把码流解一遍生成，FMBF 格式不变。适用条件是指数小于 240、码长不超过 32；服务器 cache512 的 512 个投影码长最长 23–30 bit、指数 75–127，全部满足。与原 kernel 相比另加两项检查：每个非末 block 解出的个数必须与索引一致，单符号码表中无对应码字的前缀会报错。
+  运行步骤：服务器编译；跑 `test_codec`、`test_cuda_codec`、`test_cuda_async_codec`，再对 dfloat11 测试跑 compute-sanitizer 的 memcheck 与 racecheck；单投影试测（第 0 层 expert 0 的 gate_up，packed 与 dfloat11，3 轮交替顺序，warmup 10 + 30 样本）；最后按 H13 的协议跑 64 case 矩阵（每 case warmup 5 + 20 个窗口，计时前后都逐位核对输出），packed 与 dfloat11 各 5 个独立进程，顺序 PD DP PD DP PD。
+- 超参：dfloat11 每线程 8 字节码流、每 block 512 线程；packed 为 K0（RUN.sh 调用 `build_cuda_library` 时没有开 `packed_global_fallback`，构建记录为 `-DFLUXMOE_PACKED_GLOBAL_FALLBACK=0`；H13 与引擎用的是 K1）、chunk 256、CTA 128；所有 stream 优先级 0。该开关只影响 packed，不影响 dfloat11。
+- 种子：测量不含随机性；新增测试中模拟权重用 torch 种子 20261118。
+- 环境：服务器 `fluxmoe-steve`，nvcc 13.2.78、`sm_86`。本机检查用借用的 CS336 venv（torch 2.11.0+cu130），编译器是装在本会话暂存目录的 NVIDIA wheel（nvidia-cuda-nvcc 13.0.88、nvidia-cuda-cccl 13.0.85、nvidia-nvvm 13.0.88、nvidia-cuda-crt 13.0.88），`sm_89`；本机 glibc 2.43 与 CUDA 13.0 头文件中 `rsqrt`、`rsqrtf` 的异常说明冲突，在暂存的 `crt/math_functions.h` 里给这两处声明补了 `noexcept(true)`。
+- 运行：`results/decoder-dfloat11/d11-r1.mJR3syjO`，commit `93a5680`，交付包 SHA256 `14b51c102af55c83e5b1839e88b2ee2f02fdabd646c52b6a2620f4c101fc68cc`。
+- 本机检查：RTX 4060 上 `test_cuda_async_codec` 的 15 项全部通过，新增的 dfloat11 用例覆盖各种尾部长度、奇数地址输出、跨多个 block 的模拟权重、长码、拒绝条件与码流损坏。全量 221 项中 206 项通过、14 项需要 vLLM 而跳过，1 项错误是 `test_packed_priority` 导入仓库中不存在的 `experiments` 模块，与本改动无关。同一个真实投影（第 0 层 expert 0 的 gate_up）单 stream 解码：packed 16.45 ms，dfloat11 8.39 ms，输出逐位相同；4060 笔记本卡的绝对吞吐偏低（H08 的 packed 也只有 14 GB/s），只看相对差。
+- 结果：服务器编译后 43 项回归通过；dfloat11 用例的 memcheck 0 错误、racecheck 0 hazard。
+
+  单投影试测（3 轮，每轮 30 样本）：dfloat11 0.723–0.724 ms，324.6–324.8 GB/s，P99 约 0.78 ms（由每轮第一个样本决定）；packed（K0）1.804–1.806 ms，130.1–130.2 GB/s，与 H11 中同一投影 K0 的 1.812 ms 相差 0.4%（K1 为 1.680 ms）；同字节量的显存到显存拷贝 0.861 ms（273.0 GB/s）。按不重复的读写字节计，dfloat11 每次读 158.7 MB（符号尾数、码流、gap 与 block 起点）、写 234.9 MB，合 544 GB/s；拷贝读写共 469.8 MB，合 546 GB/s，即 dfloat11 kernel 已达到拷贝的显存吞吐。
+
+  64 case 矩阵 07:11–12:04 UTC，10 个进程各 64/64 case 通过（计时前后输出逐位一致），12,800 个窗口全部保留。结果包 SHA256 `bd1fcbb03b321441393d93ed0bc656e9240d621b46240ec8108e853b317c1f7e`。汇总脚本为运行目录下的 `aggregate.py`：每 case 先对 20 窗求进程内均值与 P99（线性插值），再对 5 个进程求均值和样本 SD；表 3 各列为 64 个 case 的均值 ± SD，吞吐为每 case 原始字节（平均 1.233 GB，论文 1.23 GB）除以该 case 的均值延迟。H13 的 K1 packed 从它保留的窗口按同一方法重算，平均延迟与吞吐与 H13 原记录相同。
+
+  | | dfloat11 | packed K0（本次） | packed K1（H13） | 论文（L40S） |
+  | --- | --- | --- | --- | --- |
+  | 平均延迟（ms） | 3.90 ± 0.20 | 9.68 ± 0.41 | 8.75 ± 0.35 | 3.07 ± 0.14 |
+  | P99（ms） | 4.11 ± 0.21 | 9.78 ± 0.41 | 8.80 ± 0.36 | 3.13 ± 0.14 |
+  | 吞吐（GB/s） | 316.5 ± 2.5 | 127.4 ± 2.3 | 140.8 ± 2.6 | 401.9 ± 0.8 |
+  | 各 case 5 进程均值的最大 SD（ms） | 0.043 | 0.012 | 0.016 | |
+
+  同场配对（第 i 个 packed 进程对第 i 个 dfloat11 进程）：dfloat11 比 K0 快 2.42–2.66 倍，64 case 几何平均 2.485 倍，64 个配对降幅的 95% t 区间（df 4）都在 0 以上，最低 58.1%。与 H13 的 K1 按 case 均值比（同一张卡，不配对）：快 2.19–2.45 倍，几何平均 2.247 倍。本次 K0 比 H13 的 K1 慢 8.5%–12.0%（均值 10.6%），大于 H11/H12 中两者 5.7%–7.9% 的差；H13 用的是另一个计时脚本（`results/mixtral_full_next_20261031.ED7Tasu1/bulk/worker.py`），这部分差异没有拆开。10 个进程各自 64 case 的平均延迟，packed 为 9.679–9.684 ms，dfloat11 为 3.894–3.901 ms，不随运行顺序变化。
+
+  dfloat11 的窗口在每个 case 内逐渐变慢：前 7 窗持平，此后逐窗上升，第 19 窗比前 5 窗均值慢 8.8%；后 5 窗对前 5 窗之比在 5 个进程 × 64 case 上为 1.037–1.118（均值 1.081）。packed 没有这个现象（0.988–1.007），它的最大窗口是第 0 窗。因此 dfloat11 的 P99 比均值高 5.5%，packed 只高 1.0%。只用前 5 窗算，dfloat11 为 3.77 ± 0.18 ms、326.7 GB/s。原因没有查，可能是持续高访存负载下 GPU 降频，要在解码时同时采频率和功耗才能确认。
+
+  论文的 401.9 GB/s 是我们 316.5 GB/s 的 1.27 倍（只用前 5 窗为 1.23 倍），L40S 与 A40 的显存带宽之比为 864/696 = 1.24。
+
+  存储（64 case 均值；H13 与本次 packed 的容器和 GPU source 字节逐个相同）：只算 FMBF 容器节省 33.73%；packed 的 GPU source 节省 32.16%，其中 chunk 偏移、解码树和两张 10 bit 前缀表占原始数据的 1.57%，dfloat11 不读它们；dfloat11 的索引（分级查找表、每段 gap、每 block 起点）占原始数据的 1.29%。本次 dfloat11 的 source 两者都带，节省 30.87%；只算 dfloat11 用到的部分（符号尾数、码流、错误标志加它的索引）节省 32.44%（论文 32.4%）。各部分由 `aggregate.py` 从每个投影的 `device_source_bytes` 按分配公式反推，解码树节点数与查找表张数都核对为整数。
+- 记录：`results/decoder-dfloat11/d11-r1.mJR3syjO/fetch.WBGuhqdV/`（`summary.json`、`cases.csv` 为 `aggregate.py` 的输出）
