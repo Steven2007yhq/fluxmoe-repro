@@ -480,7 +480,7 @@ Steven2007yhq/fluxmoe-repro
   - B `rope-gpu-full-replay-prep-r4.oylLkmBi` `973dc44769e8df3d3c14206f783c9575a74b161a2f7a34538f8b01a5b933f881`：代码与 H r3 逐字节相同，只换臂名、请求命名空间与 GPU 绑定（3/4）。11-16 06:28:31 UTC 启动（attempt `47e3e2a2e2de46ef834fb6f7e6255a20`），06:38:50 加载结束，推理到第 1,401 步时服务器宕机，资源采样最后落盘于 06:48:56，当时 GPU 1/2 上有其他用户的 sglang；原件回收在 `recovery-B.HcndANL8`
   - B `rope-gpu-full-replay-prep-r5.KLFCSIdg` `6fc0d59ec4672fb8a23506d7157f011b0c39016cae8ef2c7dbe62b2f2e6cfaf8`：代码与 r4 相同，只换包 ID。11-17 07:09:48–08:05:47 UTC 运行，启动前四张 A40 都空闲，运行期间 GPU 1/2 无计算进程，成功
 - 结果：H 臂（attempt `43a8ebf12d6e4d418048d21f7bc6a523`，79.6 分钟，峰值累计 RSS 143.43 GiB）与 B 臂（attempt `2f4e10365d58490083211af2947c15e8`，56.0 分钟，峰值累计 RSS 144.06 GiB）各自的 131,072 个 greedy 预测都与四卡参考完全一致；两臂相对旧 H/B 历史各改变 277 个预测，位置与旧 H/B 对参考的 277 处差异逐条相同。两臂各自的 17 个 host-KV 恢复页逐位复算通过，恢复锚点与 H22 原件相同。H24 中 H/B 对参考的全部选词差异都来自 RoPE 缓存的构建设备。
-- 宕机：两次都发生在 B 臂推理阶段，同时另一对 GPU 上有重负载（B r3 配 H r2 推理，B r4 配 sglang），分别在推理开始后约 4 分钟和 10 分钟。B 每步要把每 rank 32 个 CPU 投影 H2D 一次，按 0.40 s/步算 TP0 持续约 18.8 GB/s、TP1 约 9.4 GB/s；H 只有第 28–31 层在 CPU，每卡约 7–9 GB/s。B 单独推理时（r2 的 27 分钟、r5 的 41 分钟）没有宕机，H r3 与 sglang 并行 64 分钟也没有。宕机前 B 的累计 RSS 稳定在约 143.7 GiB，启动前主机可用内存 372–460 GB。本账号读不到系统 journal、内核日志和 IPMI SEL，宕机原因未知。
+- 宕机：两次都是服务器停机维护，与本实验和同时运行的其他任务无关。
 - 记录：`results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/rope-gpu-full-replay-h-prep-r3.NyokKs7W/LIVE_REPORT.md`、`.../rope-gpu-full-replay-prep-r5.KLFCSIdg/LIVE_REPORT.md`；各次失败或中断的原件在对应包目录的 `recovery-B.*`
 
 ### H29 运行时并入仓库后的 B 全长回放复验
@@ -629,3 +629,43 @@ Steven2007yhq/fluxmoe-repro
 
   存储（64 case 均值；H13 与本次 packed 的容器和 GPU source 字节逐个相同）：只算 FMBF 容器节省 33.73%；packed 的 GPU source 节省 32.16%，其中 chunk 偏移、解码树和两张 10 bit 前缀表占原始数据的 1.57%，dfloat11 不读它们；dfloat11 的索引（分级查找表、每段 gap、每 block 起点）占原始数据的 1.29%。本次 dfloat11 的 source 两者都带，节省 30.87%；只算 dfloat11 用到的部分（符号尾数、码流、错误标志加它的索引）节省 32.44%（论文 32.4%）。各部分由 `aggregate.py` 从每个投影的 `device_source_bytes` 按分配公式反推，解码树节点数与查找表张数都核对为整数。
 - 记录：`results/decoder-dfloat11/d11-r1.mJR3syjO/fetch.WBGuhqdV/`（`summary.json`、`cases.csv` 为 `aggregate.py` 的输出）
+
+### H34 dfloat11 接入引擎后的首点计时与逐层计时（两卡 TP2/PP1/EP2，H/B 两臂）
+
+- 时间与机器：2026-11-18 12:55 UTC 起，服务器；原生库构建与回归在 A40 GPU 1（UUID `e81a0988`），计时在 A40 3/4（NV4），助手经 SSH 执行
+- 模型与数据：同 H22
+- 内容与方法：引擎的压缩源改为只走 H33 的 dfloat11 解码路径（commit `704db6c`）。每个投影只上传符号尾数、码流、查找表、每 64 bit 码流段的 gap、每 512 段（一个 block）的起点与错误标志，不再上传 packed 用的 chunk 偏移、解码树与两张 10 bit 前缀表；gap 与 block 起点在 CPU 解码时一并生成，创建压缩源时不用 GPU 建索引。显存核算公式随之改为只由容器字节与元素数算出，按 B 的放置 rank 0 / rank 1 的压缩源比 H31 少 100.5 / 110.3 MiB，H 的两个 rank 各少约 105.3 MiB。计时协议同 H31 r4，每臂 5 次正式运行，配对内先后交替，第一对跑完后做与 H31 相同的资格核对；10 个正式槽都按 H32 的口径开逐层计时。KV（5,900 MiB/rank）、运行时预留、主机内存绑定（rank 0 节点 7、rank 1 节点 4）、请求与采样都与 H31 r4 相同，两臂只换了解码器；dfloat11 解出的权重与 packed 逐位相同，预期各槽输出哈希与 H31 r4 一致。
+- 超参、种子、环境：同 H31 r4
+- 原生库构建：`results/decoder-dfloat11/engine-native.KMrwmwDx`，commit `704db6c`，交付包 SHA256 `317c09eaf425c6ec57d04bd9ed6697a5c9a8b80c97eb244193ce5a507e6a989c`。服务器以 `sm_86`、K1 开关构建 CPU 编解码库与 dfloat11 扩展库，扩展库与 H31 用的旧扩展库一样链接 conda 环境的 `libcudart.so.13`。GPU 1 上 46 项回归通过（含新增的引擎压缩源测试），引擎压缩源测试的 memcheck 0 错误、racecheck 0 hazard。CPU 编解码库 `0e8a4abdd6fce7499ab44d99987661ef90f54cc2b1f9393a762b76d3a3fac937`（15,192 B），扩展库 `5c31c41606de243d65194824f08975136dc418816c469465bf03e15fc5116031`（272,064 B），都在 `/home/bks-agent/fluxmoe-runs/decoder-engine-native.KMrwmwDx/native/`。结果包 SHA256 `35666a3dfc2ed974efa9834df51940032873cae29d1dc03f74ca9856463b0ce0`。
+- 计时输入：由 `results/timing-first-point/d11-r1.HvkjSWvq/make_inputs.py` 从 r4 的输入生成。两臂策略按新核算重新生成，点配置只更新策略哈希、预算账本与状态，SHORT_REUSE 换上新构建的两个库，驱动中 SHORT_REUSE 的哈希随之更新（commit `42fba87`）。点配置 SHA256 `cd3647eee07aec71e3fcffa4d824058c19213768fa8f9e9a89e295db46da882f`。
+- 各次运行：
+  - r1 `results/timing-first-point/d11-r1.HvkjSWvq`，commit `42fba87`，交付包 SHA256 `1d19831b4f5c7f4cb885801173c527e41bb36a3174fd076b371d4aed9232aa10`：12:58:36 UTC 启动后立即开始 Q1-H。此时 GPU 3/4 上有另一用户的 sglang 服务（每卡约 37 GB），vLLM 启动时空闲显存只有 6.23 GiB，不足 90% 预算而退出，没有计时数据，sglang 不受影响。RUN.sh 的空闲检查是 `nvidia-smi … | grep -qE` 且开着 pipefail：匹配到两行以上时 grep 读到第一行就退出，nvidia-smi 写下一行时收到 SIGPIPE（退出码 141），整条管道非零而被当成空闲。H32 启动时只有一个占用进程，没有触发。结果包 SHA256 `07290a56cb2869d861deedec813f980df6ff50aa39f66058b103d5b4f35e1833`。
+  - r2 `results/timing-first-point/d11-r2.8SnEAStj`，commit `42fba87`，交付包 SHA256 `3646da4344febb24e4db721662044399183f095c10dc797ca67f7de75a64d355`：代码与输入同 r1，空闲检查改为先取完整的 nvidia-smi 输出再匹配，nvidia-smi 本身失败则停止。11-19 00:45:55 UTC 启动，空闲检查通过后开始 Q1-H；同一时刻另一用户在 GPU 3/4 上新起了 sglang 服务（约 00:45:50 启动，检查时还没有建立 CUDA 上下文）。Q1-H 加载权重时由助手手动停止，避免两边争用显存，sglang 不受影响，没有计时数据。结果包 SHA256 `89cc43052cd0c890a509f84dc3462962d619ecbb3aaaedce31e5d056667b57ac`。
+  - r3 `results/timing-first-point/d11-r3.oeYa2O5h`，commit `42fba87`，交付包 SHA256 `98d3613352029e30574f623e88256a41d0c48702b860e2b580df00501798cdbd`：代码与输入同 r1。对照论文 §6.1 重新核对后去掉 Q1 资格槽（论文没有这一步），改为第一对正式运行 F1-H、F1-B 跑完后做同样的资格核对再继续；10 个正式槽都开逐层计时，不再单跑 L-H、L-B（H32 中开逐层计时的两臂前向都落在 r4 同臂 5 次的范围内）。每槽开始前要求四张 A40 连续 10 分钟（每分钟查一次）没有计算进程；运行全程每 30 秒把各卡的计算进程记入 `gpu-apps.log`。11-19 01:00:08 UTC 启动，此时 GPU 3/4 上仍有另一用户的 sglang，等待空闲。08:18:40 开始 F1-H，09:07:45 完成，运行期间四张 A40 上只有本运行的两个 worker。F1-B 09:16:46 开始，09:28:53 进入推理；09:32 同账号下另一项目（`/home/bks-agent/projects/moe-kv-oracle-a40-20261111`）在 GPU 1 上起了 sglang 测量，其启动脚本只检查 GPU 1 本身是否空闲。约 09:42 服务器因维护停机，09:53 重启，`gpu-apps.log` 最后落盘于 09:42:03，F1-B 没有输出。F1-H 的 32 个请求输出哈希与 r4 的 H 臂全部相同，吞吐 59.06 token/s（r4 H 5 次为 43.31–43.34），纯解码前向 414.9 ms（r4 为 566.9–567.2），TTFT 593.9 ms，TPOT 444.5 ms。结果在 `d11-r3.oeYa2O5h/fetch.MJF1S7Ko/`，结果包 SHA256 `7c90f2493e3f2ae37de196e95702bb057a78fe5b5409c76c9f00af20d5ba4622`。
+  - r4 `results/timing-first-point/d11-r4.Eb0ERyP4`，commit `42fba87`，交付包 SHA256 `98d3613352029e30574f623e88256a41d0c48702b860e2b580df00501798cdbd`（与 r3 逐字节相同）：维护重启后内核与驱动（595.80）未变，11-19 09:59:29 UTC 启动，F1-H 10:23:31 开始，F5-B 19:11:22 结束。结果包 SHA256 `569a2089857094ce50394d61f2b0f7cbf882669c1151c718a63e7fd61a528eac`。
+- 结果（r4）：10 个槽都正常完成，每槽 5,297 步（纯解码 5,294 步），推理期各 2 次 Triton JIT；每槽运行期间各卡上只有本槽的两个 worker（每槽 76–105 次采样）。F1-H 与 F1-B 资格核对通过：调度完全相同，131,072 个输出 token 逐个相同。8 个槽的 32 个请求输出哈希与 H31 r4 全部相同；F2-H、F3-H 在第 4,096 步就调度了请求 25（恢复时重算 16 个 token），其余槽到第 4,097 步才调度它，此后批内组成不同，请求 27、30 从第 3,329、3,398 个输出 token 起不同，两槽彼此逐 token 相同。这是 H31 r1 中见过的 host-KV 异步恢复造成的调度差异，第 4,096 步之前两者的调度与输出逐个相同。汇总方法同 H31 r4。
+
+  | | H 均值 [95% CI] | B 均值 [95% CI] | 配对差 B − H [95% CI] | H31 r4（packed）H / B |
+  | --- | --- | --- | --- | --- |
+  | 吞吐（token/s） | 59.02 [58.97, 59.07] | 79.90 [75.19, 84.61] | +20.88 [16.13, 25.63] | 43.32 / 62.96 |
+  | 平均 TTFT（ms） | 594.6 [594.0, 595.2] | 427.9 [425.8, 429.9] | −166.8 [−168.9, −164.6] | 745.8 / 584.5 |
+  | 平均 TPOT（ms） | 444.90 [444.49, 445.32] | 327.14 [306.24, 348.03] | −117.77 [−138.97, −96.56] | 604.84 / 418.80 |
+  | 纯解码步前向（ms） | 414.97 [414.78, 415.16] | 306.02 [286.50, 325.54] | −108.95 [−128.57, −89.33] | 567.01 / 388.77 |
+  | 纯解码步平均 Bact | 24.75 | 24.75 | 0 | 24.75 / 24.75 |
+  | 加载 / 预热（s） | 661–884 / 14 | 637–732 / 10–11 | | |
+
+  按配对差均值除以 H 均值，B 的吞吐高 35.4%，TTFT、TPOT、纯解码前向分别低 28.0%、26.5%、26.3%（H31 r4 为 +45.3%、−21.6%、−30.8%、−31.4%）。与 H31 r4 相比，H 的前向少 152.0 ms，B 少 82.7 ms。H 5 次前向在 414.8–415.2 ms 之间；B 的波动全部来自 F4-B，它的前向为 334.1 ms，其余 4 次为 298.8–299.1 ms，只用这 4 次时 B 的前向为 299.0 ms，比 H 低 27.9%。F4-B 的 rank 0 每层 CPU 卸载在整次运行中都是 10.4 ms（其余 B 槽 9.3 ms），32 层一致变慢，前后段没有差别，合 22.6 GB/s，每步 stall 110.5 ms（其余 74.6–75.0 ms）。F5-B 的 rank 1 每层 CPU 卸载也变慢（6.2 对 4.9 ms），但 rank 1 没有 stall，前向不受影响。原因没有查明：这两个 rank 的主机内存分布与其他槽不同（F4-B rank 0 有 4.3 GiB 在 socket 0 的节点 0、3，F5-B rank 1 有 4.4 GiB 在节点 3），但 F1-B 的 rank 0 在节点 3 上也有 2.7 GiB，CPU 卸载并没有变慢。
+
+  纯解码步逐层物化（ms，5 次运行的全部样本合并，均值 ± 总体 SD；H32 为 packed 的单槽结果；论文为表 4 的 \(B_{cfg}=32\)）：
+
+  | | B | H32 B | 论文 FluxMoE | H | H32 H | 论文 FluxMoE-H |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | CPU 卸载 | 7.32 ± 2.25（rank 0 9.50，rank 1 5.13） | 7.42 | 15.37 | 79.32 ± 8.80 | 79.36 | 126.10 |
+  | 解压 | 4.18 ± 0.27 | 10.11 | 3.12 | 4.71 ± 0.15 | 10.76 | 3.50 |
+  | E2E 物化 | 10.80 ± 5.66（rank 0 16.30，rank 1 5.30） | 10.47 | 28.13 | C 96.02 ± 12.89，D 4.84 ± 0.76 | C 96.04，D 11.07 | C 200.74，D 3.51 |
+  | 无 stall 窗口 | 13.75 ± 1.47 | 21.24 | 21.19 | C 48.38 ± 36.68，D 11.99 ± 1.34 | C 48.44，D 22.82 | C 100.30，D 13.46 |
+  | 每层平均 stall | 1.28（rank 0 2.56，rank 1 0） | 0.002 | 7.72 | 5.95 | 5.95 | 13.05 |
+  | 每步 stall | 41.0 ± 43.5（rank 0 82.0，rank 1 0） | 0.07 | 约 247 | 190.56 ± 8.89 | 190.42 | 约 418 |
+
+  运行中的解压为每层 4.2–4.7 ms，H33 单独测的是 3.90 ms。H 的 CPU 层（28–31）与 H32 相同：CPU 卸载、E2E 和 stall 都没变，每层 stall 为 76.2、19.1、76.1、19.2 ms；压缩层的窗口从 22.8 降到 12.0 ms，E2E 从 11.07 降到 4.84 ms，H 前向少的 152 ms 全部来自 28 个压缩层。B 的 rank 1 每层拷一个 down（112 MiB），从不 stall；rank 0 每层拷一个 gate_up（224 MiB，正常槽 9.3 ms，合 25.3 GB/s），E2E 15.9 ms 长于 13.5 ms 的窗口，每层都有 stall（第 1–30 层 2.0–2.6 ms，第 0 层 1.6 ms，第 31 层 6.1 ms）。B 正常槽的前向 299.0 ms 与 rank 0 的 32 次拷贝之和（约 297 ms）相当，即 B 已受 rank 0 的 PCIe 带宽限制：每步 7 GiB，接近两卡同时拷贝的 26.7 GB/s。两臂去掉 stall 后都约 224 ms（H 415.0 − 190.6，B 299.0 − 74.9），前向之差就是 stall 之差。
+- 记录：`results/timing-first-point/d11-r4.Eb0ERyP4/fetch.pWvqT0xV/`，`summary.json` 为 `d11-r4.Eb0ERyP4/aggregate.py` 的汇总输出，逐层逐步数据在各槽的 `layers.json`
