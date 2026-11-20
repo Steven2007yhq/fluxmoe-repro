@@ -47,13 +47,13 @@ def _source(source_identity):
     _policy()
 
 
-# vLLM-O：第 20–31 层整层放 CPU，其余层 BF16 常驻。A40 上论文的 12.5%（末 4 层）在 90% 显存预算内放不下，
-# 改为同一预算规则下 GPU KV 与 FluxMoE 相当的 12 层（见 exps.md H36）
-O_FIRST_CPU_LAYER = 20
+# vLLM-O：末若干层整层放 CPU，其余层 BF16 常驻，键为臂名、值为第一个 CPU 层。A40 上论文的 12.5%（末 4 层）在 90% 显存预算内
+# 放不下（见 exps.md H36）：主对照 O 放末 12 层，GPU KV 与 FluxMoE 相当；O8 放末 8 层，是放得下的最少层数
+O_FIRST_CPU_LAYER = {'O': 20, 'O8': 24}
 
 
 def cpu_key(arm, rank, layer, expert, projection):
-    need(arm in ('A', 'B', 'O'), 'unknown static placement arm')
+    need(arm in ('A', 'B', *O_FIRST_CPU_LAYER), 'unknown static placement arm')
     need(type(rank) is int and rank in range(4), 'invalid global rank')
     need(type(layer) is int and layer in range((rank // 2) * 16, (rank // 2 + 1) * 16),
          'global layer is outside rank PP ownership')
@@ -61,8 +61,8 @@ def cpu_key(arm, rank, layer, expert, projection):
          'invalid expert or projection')
     if arm == 'A':
         return layer >= 28
-    if arm == 'O':
-        return layer >= O_FIRST_CPU_LAYER
+    if arm in O_FIRST_CPU_LAYER:
+        return layer >= O_FIRST_CPU_LAYER[arm]
     return expert == 0 and projection == ('gate_up' if rank % 2 == 0 else 'down')
 
 
