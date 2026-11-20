@@ -1,4 +1,4 @@
-"""两卡 TP2/PP1/EP2 的 H/B 计时入口：B_cfg 条 ShareGPT 请求 × 每条固定输出，关闭全部诊断。
+"""两卡 TP2/PP1/EP2 的 H/B/O 计时入口（O 为 vLLM-O 基线）：B_cfg 条 ShareGPT 请求 × 每条固定输出，关闭全部诊断。
 
 加载、静态放置、KV 预算与引擎参数与 H22/H28 的长负载相同；请求清单、B_cfg（即 max_num_seqs）、输出长度与
 host 池大小取自点配置。KV 换出用原生 OffloadingConnector 加私有 host 池，不装数值采集、KV 见证、调度器信号与
@@ -361,7 +361,7 @@ def run_engine(arm, inputs, output, run_id, probe=False, layer_timing=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arm", choices=("H", "B"), required=True)
+    parser.add_argument("--arm", choices=("H", "B", "O"), required=True)
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", type=Path, required=True)

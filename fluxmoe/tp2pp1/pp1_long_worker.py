@@ -25,7 +25,8 @@ def install_static(worker, bridge=True):
     placement = pager.state.snapshot()
     backends = {key_text(key): value for key, value in placement.backends.items()}
     receipt = expected(rank, arm)
-    need(pager.rank == rank and placement.version == 0 and not pager.residents and not pager.prepared
+    need(pager.rank == rank and placement.version == 0 and sorted(pager.residents) == planned["plan"]["resident_layers"]
+         and not pager.prepared
          and backends == planned["plan"]["backends"] and pager.prefetch_enabled,
          "actual static backend placement differs")
     need({key_text(key) for key in pager._host} == set(receipt["cpu_keys"])

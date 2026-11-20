@@ -32,31 +32,45 @@ def cpu_keys(rank,arm):
          for layer in rank_spec(rank)['layers'] for expert in range(4) for projection in RAW
          if cpu_key(arm,rank+2*(layer//16),layer,expert,projection)]
 
+def resident_layers(arm):
+ from fluxmoe.tp2pp1.static_placement import O_FIRST_CPU_LAYER
+
+ return list(range(O_FIRST_CPU_LAYER))if arm=='O'else[]
+
 def expected(rank,arm='B'):
- keys=cpu_keys(rank,arm)
- require(len(keys)==32,'32 CPU-backed projections per rank required')
- groups_per_layer=2 if arm=='A' else 3
+ keys=cpu_keys(rank,arm);resident=resident_layers(arm)
+ require(len(keys)==(8*(32-len(resident))if arm=='O'else 32),'CPU-backed projections per rank differ from the static arm')
+ cpu=set(keys)
+ # 每个非常驻层按投影与后端分组，各组一条加载流、一次 RAW 等待；首次前向里最先用到两块共用缓冲的两层没有 WAR 等待
+ groups=[0 if l in resident else sum(len({TensorKey(l,e,p)in cpu for e in range(4)})for p in RAW)for l in range(32)]
+ paged=[g for l,g in enumerate(groups)if l not in resident]
+ compressed=256-len(keys)-8*len(resident)
  return dict(global_rank=rank,arm=arm,forwards=1,projection_tensors=256,cpu_keys=[key_text(k)for k in keys],
-             cpu_tensors=32,compressed_tensors=224,h2d_copies=32,decode_launches=224,
+             cpu_tensors=len(keys),compressed_tensors=compressed,h2d_copies=len(keys),decode_launches=compressed,
              h2d_bytes=sum(RAW[k.projection]for k in keys),
-             RAW_waits=32*groups_per_layer,WAR_waits=32*groups_per_layer,WAR_waits_first_forward=30*groups_per_layer)
+             RAW_waits=sum(groups),WAR_waits=sum(groups),WAR_waits_first_forward=sum(paged[2:]))
 
 def _compute(rows,arm,*,exact):
  rows=remap_rows(rows,exact=exact);ranks={}
  for rank in (0,1):
   specs={TensorKey(r['global_layer'],r['local_expert'],r['projection']):TensorSpec(TensorKey(r['global_layer'],r['local_expert'],r['projection']),r['raw_bytes'],native_bytes(r['container_bytes'],r['raw_bytes']//2))for r in rows if r['global_rank']==rank}
   require(len(specs)==256,'complete256 projection sources per rank required')
-  cpu=set(cpu_keys(rank,arm));work=expected(rank,arm)
-  budget=Budget(int(GPU_TOTAL*.9),rank_weights(rank)['dense_BF16_bytes'],KV_BYTES,2*2**30,cpu_cap=CPU_CAP_BYTES)
-  state=ResidencyState(specs.values(),cpu_keys=cpu,cpu_budget_bytes=CPU_CAP_BYTES);account=budget.account(specs,state.backends)
+  cpu=set(cpu_keys(rank,arm));work=expected(rank,arm);resident=resident_layers(arm)
+  # vLLM-O 的 CPU 层多于 7 GiB/rank 的共同上限，按其实际 CPU 字节设上限
+  cap=work['h2d_bytes']if arm=='O'else CPU_CAP_BYTES
+  budget=Budget(int(GPU_TOTAL*.9),rank_weights(rank)['dense_BF16_bytes'],KV_BYTES,2*2**30,cpu_cap=cap)
+  state=ResidencyState(specs.values(),resident,cpu,cap);account=budget.account(specs,state.backends)
   require(account['fits'] and account['pinned_CPU_bytes']==work['h2d_bytes'],'PP1 planned GPU/CPU budget or backing differs')
-  plan=dict(**encode_state(state),resident_layers=[],budget=account,per_layer=[dict(global_layer=l,resident=False,CPU_keys=[key_text(k)for k in sorted(cpu)if k.layer==l],reason=f'frozen static {arm}; no actuation')for l in range(32)])
+  plan=dict(**encode_state(state),resident_layers=resident,budget=account,per_layer=[dict(global_layer=l,resident=l in resident,CPU_keys=[key_text(k)for k in sorted(cpu)if k.layer==l],reason=f'frozen static {arm}; no actuation')for l in range(32)])
   ranks[str(rank)]=dict(rank_spec=rank_spec(rank),budget_parameters=asdict(budget),plan=plan,expected_per_forward=work)
- require(sum(r['plan']['budget']['pinned_CPU_bytes']for r in ranks.values())==GLOBAL_CPU_BYTES,'global backing must remain10.5GiB')
- return dict(protocol=f'tp2pp1-static-{arm.lower()}-cache512-v1'if exact else'tp2pp1-source-size-preview-not-executable',revision=REVISION,source_id=SOURCE,exact_sources=exact,ranks=ranks,cache_manifest_sha256=CACHE_SHA if exact else None,formal_performance_allowed=False,controlled_correctness_only=True,rank_view={'0':[0,2],'1':[1,3]},static_placement=dict(arm=arm,policy='H_last_four_global_layers_CPU'if arm=='A' else'distributed_one_gate_up_and_one_down_per_layer',execution_allowed=exact,cache_manifest_verified=exact,global_actual_cpu_bytes=GLOBAL_CPU_BYTES,common_per_rank_cpu_cap_bytes=CPU_CAP_BYTES,sum_per_rank_caps_bytes=2*CPU_CAP_BYTES,cap_sum_is_actual_usage=False,global_projection_tensors=512,global_cpu_projection_tensors=64,global_decode_launches_per_forward=448,global_h2d_copies_per_forward=64,global_h2d_bytes_per_forward=GLOBAL_CPU_BYTES,version=0,residents=[],migrations=0,original_projection_order=['gate_up','down'],stream_priority=0,fixed_topology=dict(TP=2,PP=1,EP=2,DP=1,world_size=2)))
+ works=[r['expected_per_forward']for r in ranks.values()];cpu_total=sum(r['plan']['budget']['pinned_CPU_bytes']for r in ranks.values())
+ require(arm=='O'or cpu_total==GLOBAL_CPU_BYTES,'global backing must remain10.5GiB')
+ cap=ranks['0']['budget_parameters']['cpu_cap']
+ policy={'A':'H_last_four_global_layers_CPU','B':'distributed_one_gate_up_and_one_down_per_layer','O':'O_last_twelve_global_layers_CPU_others_BF16_resident'}[arm]
+ return dict(protocol=f'tp2pp1-static-{arm.lower()}-cache512-v1'if exact else'tp2pp1-source-size-preview-not-executable',revision=REVISION,source_id=SOURCE,exact_sources=exact,ranks=ranks,cache_manifest_sha256=CACHE_SHA if exact else None,formal_performance_allowed=False,controlled_correctness_only=True,rank_view={'0':[0,2],'1':[1,3]},static_placement=dict(arm=arm,policy=policy,execution_allowed=exact,cache_manifest_verified=exact,global_actual_cpu_bytes=cpu_total,common_per_rank_cpu_cap_bytes=cap,sum_per_rank_caps_bytes=2*cap,cap_sum_is_actual_usage=False,global_projection_tensors=512,global_cpu_projection_tensors=sum(w['cpu_tensors']for w in works),global_decode_launches_per_forward=sum(w['decode_launches']for w in works),global_h2d_copies_per_forward=sum(w['h2d_copies']for w in works),global_h2d_bytes_per_forward=cpu_total,version=0,residents=resident_layers(arm),migrations=0,original_projection_order=['gate_up','down'],stream_priority=0,fixed_topology=dict(TP=2,PP=1,EP=2,DP=1,world_size=2)))
 
 def load_exact(cache,arm):
- require(arm in ('A','B'),'unknown short PP1 placement')
+ require(arm in ('A','B','O'),'unknown short PP1 placement')
  b=Path(cache).read_bytes();require(hashlib.sha256(b).hexdigest()==CACHE_SHA,'cache512 manifest SHA differs')
  m=json.loads(b);require(m['status']=='CPU_full512_prepared'and m['revision']==REVISION,'exact cache not prepared')
  return m,_compute(m['tensors'],arm,exact=True)

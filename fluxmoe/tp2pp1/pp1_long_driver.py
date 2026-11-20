@@ -16,7 +16,7 @@ import sys
 import time
 import traceback
 
-from fluxmoe.tp2pp1.pp1_long_config import HOST_KV, MAX_LEN, FLAGS
+from fluxmoe.tp2pp1.pp1_long_config import ARM, HOST_KV, MAX_LEN, FLAGS
 
 GIB = 1 << 30
 BLOCK_SIZE = 16
@@ -264,7 +264,7 @@ def launch_environment(config, work, reuse, point_sha256=POINT_SHA256):
         "FLUXMOE_ENABLE_TP2_EP2": "0",
         "FLUXMOE_ENABLE_PAPER_DYNAMIC": "1",
         "FLUXMOE_PAPER_CONTROLLED_TRANSITIONS": "1",
-        "FLUXMOE_STATIC_ARM": "A" if arm == "H" else "B",
+        "FLUXMOE_STATIC_ARM": ARM[arm],
         "FLUXMOE_PP1_LONG_ARM": arm,
         "FLUXMOE_PP1_LONG_WORK": str(work),
         "FLUXMOE_PP1_LONG_POINT": str(Path(config["inputs"]) / "POINT.json"),
