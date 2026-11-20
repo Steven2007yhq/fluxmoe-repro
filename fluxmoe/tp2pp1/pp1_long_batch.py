@@ -6,10 +6,10 @@ import re
 import time
 from pathlib import Path
 
-from fluxmoe.tp2pp1.pp1_long_config import CONTEXT_TOKENS, POINT, need, object_sha
+from fluxmoe.tp2pp1.freeze_requests import request_id
+from fluxmoe.tp2pp1.pp1_long_config import CONTEXT_TOKENS, need, object_sha, workload_name
 
 
-REQUEST_COUNT = 32
 VOCAB_SIZE = 32000
 SAMPLING = {
     "temperature": 0.0,
@@ -26,19 +26,19 @@ def _token_ids(tokens):
 
 
 def load_frozen_requests(path, expected_sha256):
+    """读冻结的请求清单；请求数与每条输出长度取自清单本身，由清单哈希绑定。"""
     data = Path(path).read_bytes()
     need(sha256(data).hexdigest() == expected_sha256, "frozen long request manifest hash differs")
     manifest = json.loads(data)
     rows = manifest["requests"]
-    need(manifest["experiment"] == POINT and manifest["all_requests_available_initially"] is True
-         and manifest["request_count"] == len(rows) == REQUEST_COUNT
-         and manifest["output_tokens_per_request"] == CONTEXT_TOKENS
-         and manifest["total_output_tokens"] == REQUEST_COUNT * CONTEXT_TOKENS,
+    count, output_tokens = manifest["request_count"], manifest["output_tokens_per_request"]
+    need(manifest["experiment"] == workload_name(count, output_tokens) and manifest["all_requests_available_initially"] is True
+         and count == len(rows) and manifest["total_output_tokens"] == count * output_tokens,
          "frozen long batch shape differs")
     for ordinal, row in enumerate(rows):
         tokens = row["prompt_token_ids"]
-        need(row["ordinal"] == ordinal and row["request_id"] == f"sharegpt-p32-{ordinal:02d}"
-             and row["output_tokens"] == CONTEXT_TOKENS and 0 < len(tokens) == row["prompt_tokens"]
+        need(row["ordinal"] == ordinal and row["request_id"] == request_id(count, ordinal)
+             and row["output_tokens"] == output_tokens and 0 < len(tokens) == row["prompt_tokens"]
              and _token_ids(tokens) and row["prompt_sha256"] == object_sha(tokens),
              "frozen long request identity or prompt tokens differ")
     return rows
@@ -107,11 +107,13 @@ def run_frozen_batch(engine, scheduler_core, sampling, manifest_path, manifest_s
                      on_admitted, on_completed, check_resources):
     """Return client-visible times and tokens. The caller owns device completion fences."""
     need(re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", namespace) is not None, "invalid long request namespace")
-    need(all(getattr(sampling, key) == value for key, value in SAMPLING.items())
+    frozen = load_frozen_requests(manifest_path, manifest_sha256)
+    output_tokens = frozen[0]["output_tokens"]
+    expected = dict(SAMPLING, min_tokens=output_tokens, max_tokens=output_tokens)
+    need(all(getattr(sampling, key) == value for key, value in expected.items())
          and sampling.ignore_eos is True and sampling.skip_reading_prefix_cache is False
          and sampling.output_kind.name == "DELTA" and not sampling.trace_decode_token_ids,
          "long sampling differs or incremental token outputs were not requested")
-    frozen = load_frozen_requests(manifest_path, manifest_sha256)
     check_resources()
     admitted, arrival, released_ns = _admit(engine, scheduler_core, frozen, sampling, namespace, on_admitted)
     progress = {
@@ -136,7 +138,7 @@ def run_frozen_batch(engine, scheduler_core, sampling, manifest_path, manifest_s
                 completion = output.outputs[0]
                 new_tokens = completion.token_ids
                 tokens = row["token_ids"]
-                need(len(tokens) + len(new_tokens) <= CONTEXT_TOKENS and _token_ids(new_tokens),
+                need(len(tokens) + len(new_tokens) <= output_tokens and _token_ids(new_tokens),
                      "long output exceeds bounds or has invalid tokens")
                 if new_tokens:
                     if not tokens:
@@ -144,7 +146,7 @@ def run_frozen_batch(engine, scheduler_core, sampling, manifest_path, manifest_s
                     row["last_token_ns"] = observed_ns
                     tokens.extend(new_tokens)
                 if output.finished:
-                    need(len(tokens) == CONTEXT_TOKENS and completion.finish_reason == "length"
+                    need(len(tokens) == output_tokens and completion.finish_reason == "length"
                          and completion.stop_reason is None,
                          "long request ended before its fixed token limit or with a non-length reason")
                     row["finished_ns"] = observed_ns
@@ -160,6 +162,6 @@ def run_frozen_batch(engine, scheduler_core, sampling, manifest_path, manifest_s
         "arrival_unix_seconds": arrival,
         "service_start_monotonic_ns": released_ns,
         "last_request_completion_monotonic_ns": max(row["finished_ns"] for row in progress.values()),
-        "successful_output_tokens": REQUEST_COUNT * CONTEXT_TOKENS,
+        "successful_output_tokens": len(frozen) * output_tokens,
         "requests": list(progress.values()),
     }

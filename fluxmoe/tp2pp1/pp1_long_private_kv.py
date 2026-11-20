@@ -7,13 +7,10 @@ from pathlib import Path
 
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
-from fluxmoe.tp2pp1.pp1_long_config import need
+from fluxmoe.tp2pp1.pp1_long_config import need, point_host_kv
 
 
 BLOCK_BYTES_PER_RANK = 2**20
-BLOCKS = 12288
-CPU_BYTES_PER_RANK = BLOCK_BYTES_PER_RANK * BLOCKS
-CPU_BYTES = 2 * CPU_BYTES_PER_RANK
 
 
 class PrivateRankCPUOffloadingSpec(CPUOffloadingSpec):
@@ -27,8 +24,10 @@ class PrivateRankCPUOffloadingSpec(CPUOffloadingSpec):
         need(rank in (0, 1) and self.config.parallel.world_size == 2,
              "long host KV requires exactly two TP ranks")
         need(self.offload_prompt_only is False, "long host KV must also store decode blocks")
-        need(self.extra_config["cpu_bytes_to_use"] == CPU_BYTES, "long host KV byte limit differs")
-        need(self.num_blocks == BLOCKS and self.blocks_per_chunk == 1
+        cpu_bytes = point_host_kv()
+        blocks = cpu_bytes // 2 // BLOCK_BYTES_PER_RANK
+        need(self.extra_config["cpu_bytes_to_use"] == cpu_bytes, "long host KV byte limit differs")
+        need(self.num_blocks == blocks and self.blocks_per_chunk == 1
              and self.cpu_page_size_per_worker == BLOCK_BYTES_PER_RANK
              and self.kv_bytes_per_chunk == 2 * BLOCK_BYTES_PER_RANK
              and self.replicated_layout is False, "private host KV block geometry differs")
@@ -46,11 +45,11 @@ class PrivateRankCPUOffloadingSpec(CPUOffloadingSpec):
             need(len({id(tensor) for tensor in cpu_tensors}) == len(page_bytes),
                  "duplicate private host KV tensors")
             need(all(tensor is other and tensor.device.type == "cpu" and tensor.is_pinned()
-                     and tuple(tensor.shape) == (BLOCKS, size)
+                     and tuple(tensor.shape) == (blocks, size)
                      for tensor, other, size in zip(cpu_tensors, load.src_tensors, page_bytes, strict=True)),
                  "private host KV pages must be pinned and shared by both transfer directions")
             total = sum(tensor.numel() * tensor.element_size() for tensor in cpu_tensors)
-            need(total == CPU_BYTES_PER_RANK, "actual private host KV bytes differ")
+            need(total == cpu_bytes // 2, "actual private host KV bytes differ")
             receipt = receipt_dir / f"host-kv-rank{rank}-pid{os.getpid()}.json"
             with receipt.open("x", encoding="utf-8") as stream:
                 json.dump({
@@ -59,7 +58,7 @@ class PrivateRankCPUOffloadingSpec(CPUOffloadingSpec):
                     "pid": os.getpid(),
                     "created_unix_ns": time.time_ns(),
                     "bytes": total,
-                    "blocks": BLOCKS,
+                    "blocks": blocks,
                     "page_bytes": BLOCK_BYTES_PER_RANK,
                     "distinct_buffers": len(cpu_tensors),
                     "decode_blocks_enabled": True,

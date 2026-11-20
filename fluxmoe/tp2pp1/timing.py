@@ -1,7 +1,8 @@
-"""两卡 TP2/PP1/EP2 的 H/B 计时入口：首点 32 条 ShareGPT 请求 × 4096 输出，关闭全部诊断。
+"""两卡 TP2/PP1/EP2 的 H/B 计时入口：B_cfg 条 ShareGPT 请求 × 每条固定输出，关闭全部诊断。
 
-加载、静态放置、KV 预算与引擎参数与 H22/H28 的长负载相同；KV 换出用原生 OffloadingConnector 加同一私有
-host 池，不装数值采集、KV 见证、调度器信号与每步日志。保留的测量：
+加载、静态放置、KV 预算与引擎参数与 H22/H28 的长负载相同；请求清单、B_cfg（即 max_num_seqs）、输出长度与
+host 池大小取自点配置。KV 换出用原生 OffloadingConnector 加私有 host 池，不装数值采集、KV 见证、调度器信号与
+每步日志。保留的测量：
 - 图 5：前端按主机单调时钟记录共同放行时刻与每个请求的首 token、末 token、完成时刻；
 - 图 6(b)：每个 rank 在每次根 forward 前后各记一个 CUDA event（不同步，结束 fence 后再读），
   前端按调度结果记录每步调度的请求数与其中的解码请求数；
@@ -182,15 +183,21 @@ def record_steps(scheduler, rows):
     return lambda: delattr(scheduler, "schedule")
 
 
+def read_point(inputs):
+    return json.loads((Path(inputs) / "POINT.json").read_text())
+
+
 def qualify(first, second):
     """资格：两次运行都生成满全部 token；两者按请求对齐的逐步调度在分歧之前完全相同，且这段内采样出的输出逐个相同。"""
     runs = []
     for directory in (Path(first), Path(second)):
+        shape = read_point(json.loads((directory / "config.json").read_text())["inputs"])["configuration"]
         requests = json.loads((directory / "requests.json").read_text())["requests"]
         steps = json.loads((directory / "steps.json").read_text())["steps"]
         name = {row["internal_id"]: row["external_id"].rsplit(".", 1)[1] for row in requests}
         tokens = {name[row["internal_id"]]: row["token_ids"] for row in requests}
-        assert len(tokens) == 32 and all(len(v) == 4096 for v in tokens.values()), f"{directory} incomplete"
+        assert len(tokens) == shape["B_cfg"] and all(len(v) == shape["output_tokens_each"] for v in tokens.values()), \
+            f"{directory} incomplete"
         schedule = [sorted((name[i], count, sample) for i, count, sample in row["scheduled"]) for row in steps]
         runs.append((tokens, schedule))
     (tokens_a, schedule_a), (tokens_b, schedule_b) = runs
@@ -254,11 +261,11 @@ def summarize_layers(steps, layers):
                 both=table([step for per_step in ranks for step in per_step]))
 
 
-def probe_memory(llm, core, engine, workload, run_id, output):
+def probe_memory(llm, core, engine, requests, run_id, output):
     """显存探测：一步调度满 max_num_batched_tokens 个 prefill token，记录这一步前后每个 rank 的峰值占用。"""
     from vllm import SamplingParams
     budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
-    tokens = [t for row in workload["requests"] for t in row["prompt_token_ids"]]
+    tokens = [t for row in requests for t in row["prompt_token_ids"]]
     first = min(budget, engine.vllm_config.model_config.max_model_len - 1)
     lengths = [n for n in (first, budget - first) if n]
     prompts = [dict(prompt_token_ids=(tokens * (n // len(tokens) + 1))[:n],
@@ -279,12 +286,18 @@ def run_engine(arm, inputs, output, run_id, probe=False, layer_timing=False):
     from vllm.sampling_params import RequestOutputKind
     from fluxmoe.tp2pp1 import pp1_long_driver as driver
     from fluxmoe.tp2pp1 import pp1_long_worker as worker
-    from fluxmoe.tp2pp1.pp1_long_batch import SAMPLING, run_frozen_batch
+    from fluxmoe.tp2pp1.pp1_long_batch import load_frozen_requests, run_frozen_batch
     from fluxmoe.tp2pp1.pp1_long_runtime_config import timing_kv_transfer_options
 
     config = json.loads((output / "config.json").read_text())
-    workload = driver.read_workload(config)
+    point = read_point(config["inputs"])
+    shape = point["configuration"]
+    requests = load_frozen_requests(config["request_manifest"], point["request_manifest_sha256"])
+    driver.require(len(requests) == shape["B_cfg"] == shape["max_num_seqs"]
+                   and all(row["output_tokens"] == shape["output_tokens_each"] == shape["sampling"]["max_tokens"] for row in requests),
+                   "request manifest differs from the point configuration")
     options = driver.engine_options(config, output)
+    options["max_num_seqs"] = shape["max_num_seqs"]
     options["kv_transfer_config"] = timing_kv_transfer_options()
     write_json(output / "engine-options.json", options)
     started = time.monotonic_ns()
@@ -299,7 +312,7 @@ def run_engine(arm, inputs, output, run_id, probe=False, layer_timing=False):
 
         warmup = [dict(prompt_token_ids=row["prompt_token_ids"],
                        cache_salt=sha256(f"{run_id}.warmup.{row['request_id']}".encode()).hexdigest())
-                  for row in workload["requests"]]
+                  for row in requests]
         warm_sampling = SamplingParams(temperature=0.0, ignore_eos=True, min_tokens=WARMUP_TOKENS,
                                        max_tokens=WARMUP_TOKENS, seed=27415, detokenize=False)
         warm = llm.generate(warmup, warm_sampling, use_tqdm=False)
@@ -307,15 +320,15 @@ def run_engine(arm, inputs, output, run_id, probe=False, layer_timing=False):
         while core.scheduler.has_requests():
             engine.step()
         if probe:
-            probe_memory(llm, core, engine, workload, run_id, output)
+            probe_memory(llm, core, engine, requests, run_id, output)
             return
         llm.collective_rpc(timing_begin, kwargs=dict(layers=layer_timing))
         warmed = time.monotonic_ns()
 
         steps = []
         restore = record_steps(core.scheduler, steps)
-        sampling = SamplingParams(**SAMPLING, seed=27415, detokenize=False, output_kind=RequestOutputKind.DELTA)
-        results = run_frozen_batch(engine, core, sampling, config["request_manifest"], driver.WORKLOAD_SHA256,
+        sampling = SamplingParams(**shape["sampling"], seed=shape["seed"], detokenize=False, output_kind=RequestOutputKind.DELTA)
+        results = run_frozen_batch(engine, core, sampling, config["request_manifest"], point["request_manifest_sha256"],
                                    f"{run_id}.{arm}", lambda rows: None, lambda row: None, lambda: None)
         drain_steps = 0
         while core.scheduler.has_requests():

@@ -4,7 +4,7 @@ from copy import copy
 import os
 from pathlib import Path
 
-from fluxmoe.tp2pp1.pp1_long_config import HOST_KV, KV_LAYOUT, need, point_gpu_kv, validate_long_config
+from fluxmoe.tp2pp1.pp1_long_config import HOST_KV, KV_LAYOUT, need, point_gpu_kv, point_host_kv, validate_long_config
 from fluxmoe.tp2pp1.pp1_long_witness import PAYLOAD_BYTES, connector_config
 
 
@@ -13,13 +13,13 @@ def method_kv_transfer_options(directory):
 
 
 def timing_kv_transfer_options():
-    """计时运行：原生 OffloadingConnector 加同一私有 host 池，不做见证哈希。"""
+    """计时运行：原生 OffloadingConnector 加同一私有 host 池，不做见证哈希；host 池大小取自点配置。"""
     return {
         "kv_connector": "OffloadingConnector",
         "kv_role": "kv_both",
         "kv_load_failure_policy": "fail",
         "kv_connector_extra_config": {
-            "cpu_bytes_to_use": HOST_KV,
+            "cpu_bytes_to_use": point_host_kv(),
             "blocks_per_chunk": 1,
             "offload_prompt_only": False,
             "spec_name": "PrivateRankCPUOffloadingSpec",
@@ -46,9 +46,9 @@ def validate_long_method_config(config, model_config):
     # already validated fields into the retained long loader's native view.
     base_view = copy(config)
     base_view.cache_config = copy(cache)
-    base_view.cache_config.kv_offloading_size = HOST_KV // 2**30
+    base_view.cache_config.kv_offloading_size = point_host_kv() // 2**30
     base_view.kv_transfer_config = copy(transfer)
     base_view.kv_transfer_config.kv_connector = "OffloadingConnector"
     base_view.kv_transfer_config.kv_connector_module_path = None
-    base_view.kv_transfer_config.kv_connector_extra_config = {"cpu_bytes_to_use": HOST_KV}
+    base_view.kv_transfer_config.kv_connector_extra_config = {"cpu_bytes_to_use": point_host_kv()}
     validate_long_config(base_view, model_config)

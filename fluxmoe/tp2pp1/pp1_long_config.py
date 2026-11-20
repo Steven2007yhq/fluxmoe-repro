@@ -29,6 +29,11 @@ CONTEXT_TOKENS = 4096
 FLAGS = dict(formal_performance_allowed=False,full_model_audit_passed=False)
 
 
+def workload_name(count, output_tokens):
+    """负载点名：B_cfg 条请求、每条输出 output_tokens 个 token。"""
+    return f"M-A40-P{count}-L{output_tokens}-HB"
+
+
 def need(condition, detail):
     if not condition:
         raise ValueError(detail)
@@ -52,7 +57,7 @@ def object_sha(obj):
     return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
 
 
-def long_policy(cache, arm, gpu_kv=GPU_KV, runtime=2*GIB):
+def long_policy(cache, arm, gpu_kv=GPU_KV, runtime=2*GIB, host_kv=HOST_KV):
     from fluxmoe.tp2pp1.pp1_cache import cache_view, load_exact
     from fluxmoe.tp2pp1.pp1_policy import Budget, specs_from_manifest, text_key
 
@@ -70,7 +75,7 @@ def long_policy(cache, arm, gpu_kv=GPU_KV, runtime=2*GIB):
              "long PP1 GPU budget or CPU backing differs")
         ranks[str(rank)] = dict(row,budget_parameters=asdict(budget),plan=dict(row["plan"],budget=account))
     return source,dict(prior,ranks=ranks,protocol=f"tp2pp1-static-{arm.lower()}-cache512-long-v1",
-                       host_KV_budget_bytes_aggregate=HOST_KV,declared_KV_layout=KV_LAYOUT,**FLAGS)
+                       host_KV_budget_bytes_aggregate=host_kv,declared_KV_layout=KV_LAYOUT,**FLAGS)
 
 
 def point_gpu_kv():
@@ -80,6 +85,15 @@ def point_gpu_kv():
 
 def point_max_batched_tokens():
     return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["configuration"]["max_num_batched_tokens"]
+
+
+def point_max_num_seqs():
+    return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["configuration"]["max_num_seqs"]
+
+
+def point_host_kv():
+    """当前点配置的聚合 host-KV 字节数（两 rank 之和）。"""
+    return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["host_KV"]["aggregate_bytes"]
 
 
 def point_host_memory_node(rank):
@@ -94,13 +108,13 @@ def validate_long_config(config, model_config):
     scheduler = config.scheduler_config
     transfer = config.kv_transfer_config
     need(model_config.max_model_len==MAX_LEN and config.use_v2_model_runner is True,"long V2 model envelope differs")
-    need(scheduler.max_num_seqs==32 and scheduler.max_num_batched_tokens==point_max_batched_tokens()
+    need(scheduler.max_num_seqs==point_max_num_seqs() and scheduler.max_num_batched_tokens==point_max_batched_tokens()
          and scheduler.enable_chunked_prefill is True,"long scheduler envelope differs")
     need(cache.block_size==16 and cache.kv_cache_memory_bytes==point_gpu_kv()
-         and cache.kv_offloading_size==24 and cache.kv_offloading_backend=="native"
+         and cache.kv_offloading_size==point_host_kv()//GIB and cache.kv_offloading_backend=="native"
          and cache.enable_prefix_caching is False,"long KV budget/backend differs")
     need(transfer is not None and transfer.kv_connector=="OffloadingConnector"
-         and transfer.kv_role=="kv_both" and transfer.kv_connector_extra_config=={"cpu_bytes_to_use":HOST_KV}
+         and transfer.kv_role=="kv_both" and transfer.kv_connector_extra_config=={"cpu_bytes_to_use":point_host_kv()}
          and not getattr(transfer,"kv_connector_module_path",None),"exact native CPU connector required")
     need("expandable_segments:True" not in os.environ.get("PYTORCH_CUDA_ALLOC_CONF",""),"KV allocator incompatible")
     old_view = copy(config)
@@ -117,11 +131,14 @@ def qualified_long_cache():
     point_file = Path(os.environ["FLUXMOE_PP1_LONG_POINT"])
     need(sha(point_file)==os.environ["FLUXMOE_PP1_LONG_POINT_SHA256"],"long point config changed")
     point = read(point_file)
-    need(point["experiment"]==POINT and point["sequence"]["automatic_retries"]==0,"wrong long PP1 scope")
+    shape = point["configuration"]
+    need(point["experiment"]==workload_name(shape["B_cfg"],shape["output_tokens_each"])
+         and point["sequence"]["automatic_retries"]==0,"wrong long PP1 scope")
     arm = os.environ["FLUXMOE_PP1_LONG_ARM"]
     need(arm in ARM,"wrong long PP1 arm")
     source,policy = long_policy(os.environ["FLUXMOE_PAPER_FULL_CACHE"],arm,point["GPU_KV"]["bytes_per_rank"],
-                                point["rank_gpu_and_expert_budgets"][arm][0]["runtime_reserve_bytes"])
+                                point["rank_gpu_and_expert_budgets"][arm][0]["runtime_reserve_bytes"],
+                                point["host_KV"]["aggregate_bytes"])
     policy_path = Path(os.environ["FLUXMOE_PAPER_PLANS"])
     need(sha(policy_path)==point["arm_policy_sha256"][arm] and read(policy_path)==policy,"long static policy differs")
     return ARM[arm],cache_view(source),policy
