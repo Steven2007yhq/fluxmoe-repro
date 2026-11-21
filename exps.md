@@ -723,3 +723,17 @@ Steven2007yhq/fluxmoe-repro
 - 代码与输入：commit `014ebbe`；输入由 `python -m fluxmoe.tp2pp1.vllm_o_point {O|O8} <H34 输入> <cache512 清单> <输出>` 生成，H/B 两臂的策略在该提交下与 H34 逐字节相同。点配置 SHA256：O `8b556021852f8762947580d30e4372a485f10c085fd8b49120fbecda8f8379f7`，O8 `562c03de0e1ea82378ee1b12e791323b4fa623041f3491bb3865fbfd04cc43f9`。
 - 各次运行：
   - r1 `results/timing-vllm-o/P32-L4096-r1.1klGtAEI`，commit `014ebbe`，交付包 SHA256 `25a7f36cecb8435fadecb2b5bdd07f7c52a92eb74505aeb965bec2732a6f304d`：顺序为 F1-O、资格核对、F2-O 至 F5-O、F1-O8、O8 资格核对；RUN.sh 等 H35 的会话结束且其 done.utc 存在后才开始。11-20 06:36:32 UTC 启动，等 H35 结束后 F1-O 于 23:10:34 开始。
+
+### H37 B_cfg 扫描：B_cfg=128、输出 4096（两卡 TP2/PP1/EP2，H/B 两臂）
+
+- 时间与机器：2026-11-21 02:12 UTC 上传并启动，排在 H36 之后；服务器 A40 3/4（NV4），助手经 SSH 执行
+- 模型与数据：模型同 H22。请求清单由 `python -m fluxmoe.tp2pp1.freeze_requests 128 4096 <首点清单源目录> <输出>` 生成，按 prompt token 数分层的名额为首点的 4 倍（16–31、32–63、64–95、128–192 各 40、56、28、4 条），包含 H35 的全部 64 条 prompt。prompt 长度 16–170，均值 48.2；全部请求的完整历史为每 rank 33,215 块。清单 SHA256 `c7d8c3a20f34f37e9b27f88e396053861a3ddf3bbe231729ccbe099716c64008`。
+- 内容与方法：协议同 H35。与 H35 相比改四项：请求清单换成上述 128 条；`max_num_seqs` 取 128；host-KV 为每 rank 34 GiB（聚合 68 GiB，34,816 块/rank），运行中不会写满；主机内存另设两项（主机内存的组成见 H35 结果）：
+  - 大于 64 MiB 的 pinned 分配不按 2 的幂取整、释放时不缓存，即 worker 环境 `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:64,pinned_max_cached_size_mb:64`。host-KV 每层 1,088 MiB，取整时每 rank 实占 64 GiB。缓存也要关掉，因为 torch 的 pinned 空闲表按 2 的幂分桶取块、不核对块的大小。CPU 专家（224 / 112 MiB）随之不再取整。
+  - 加载器建好静态放置后、引擎分配 host-KV 之前，把留在 CPU 的本 rank 全部专家原始权重（42 GiB，非 pinned）的存储缩为 0。它们只在动态改放置与拆卸恢复时用，静态放置的运行中不读。加载器日志的 `CPU_expert_backups_release` 段记有前后的 VmRSS。
+
+  预计每 rank 主机内存约 45–48 GiB（H35 为 85–89 GiB）。两项设置只改变没有被读取的内存，计时路径上的拷贝不变。GPU KV、运行时预留、主机内存绑定、`max_num_batched_tokens`、采样与 dfloat11 原生库都与 H34 相同；两臂策略只有 host-KV 字段变化。
+- 超参、种子、环境：同 H34
+- 代码与输入：commit `6daca51`，扫描点的点配置带上述两项主机内存设置，由计时入口与加载器执行；点配置由 `python -m fluxmoe.tp2pp1.sweep_point <H34 输入> <清单> <cache512 清单> <输出>` 生成，SHA256 `d33a3eacd22a895034528ca45acbd1d710cf6878a4e7b699875ae7a17a36fca5`。
+- 各次运行：
+  - r1 `results/timing-sweep/P128-L4096-r1.7kWjfA5n`，commit `6daca51`，交付包 SHA256 `cfe8c56180b492e6e6c397b0049f10b0bdaa9cd194298d8db5db1dbb3dfcf927`：槽的顺序与资格核对同 H35；RUN.sh 等 H36 的会话结束且其 done.utc 存在后才开始。11-21 02:12:50 UTC 启动。
