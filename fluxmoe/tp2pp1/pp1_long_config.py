@@ -100,6 +100,11 @@ def point_host_memory_node(rank):
     return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["configuration"]["host_memory_nodes"][rank]
 
 
+def point_releases_cpu_backups():
+    """点配置是否要求加载后释放 CPU 上的专家原始权重（B_cfg=128 起的扫描点）。"""
+    return read(os.environ["FLUXMOE_PP1_LONG_POINT"])["configuration"].get("release_cpu_expert_backups", False)
+
+
 def validate_long_config(config, model_config):
     """Keep all short model/parallel guards and allow only the exact new KV scope."""
     from fluxmoe.ep2_contract import validate_config as validate_original

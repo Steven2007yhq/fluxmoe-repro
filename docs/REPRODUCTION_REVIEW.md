@@ -142,7 +142,7 @@ H35 换成 64 条请求（包含首点的 32 条 prompt），`max_num_seqs` 取 
 
 前向几乎不随 B_cfg 变化，吞吐的增加全部来自 Bact，而 Bact 受 GPU KV 限制：64 条请求同时解码约 1,400 步后 5,900 MiB 的 KV 写满，请求陆续换出到 host-KV，最后约 20% 的步数只剩个位数请求。两臂 KV 相同，所以 Bact 也相同，FluxMoE 的优势只来自 stall。逐层物化与首点基本相同：FluxMoE 每层平均 stall 1.41 ms，FluxMoE-H 5.95 ms，少 76.3%（论文 B_cfg 64/128 为 39.8–44.8%）。FluxMoE 的 5 次前向又分成两组（约 332 与 304 ms），慢的两次都是 rank 0 每层 H2D 慢约 9%，与首点那一次现象相同，原因仍未查明；只用正常的 3 次时降幅为 26.9%。
 
-每个 rank 的主机内存在运行结束时约 85–89 GiB，比首点多约 16 GiB，其中 host-KV 只多 5 GiB。B_cfg=256 时 host-KV 要约 66 GiB/rank，而每个 NUMA 节点只有 126 GiB，需要先弄清其余增量的来源。
+每个 rank 的主机内存在运行结束时约 85–89 GiB，比首点多约 16 GiB，全部来自 host-KV：torch 的 pinned 分配器把每层的 host-KV 张量向上取整到 2 的幂，17 GiB/rank 的 host-KV 实占 32 GiB。另有 42 GiB/rank 是加载时留在 CPU 的专家原始权重，运行中不读。照现状，B_cfg=128 约需 120 GiB/rank，B_cfg=256 更多，而每个 rank 绑定的 NUMA 节点只有 126 GiB。
 
 ## 尚未覆盖
 

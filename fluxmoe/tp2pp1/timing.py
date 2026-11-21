@@ -1,8 +1,8 @@
 """两卡 TP2/PP1/EP2 的 H/B/O/O8 计时入口（O、O8 为 vLLM-O 基线的两种卸载层数）：B_cfg 条 ShareGPT 请求 × 每条固定输出，关闭全部诊断。
 
-加载、静态放置、KV 预算与引擎参数与 H22/H28 的长负载相同；请求清单、B_cfg（即 max_num_seqs）、输出长度与
-host 池大小取自点配置。KV 换出用原生 OffloadingConnector 加私有 host 池，不装数值采集、KV 见证、调度器信号与
-每步日志。保留的测量：
+加载、静态放置、KV 预算与引擎参数与 H22/H28 的长负载相同；请求清单、B_cfg（即 max_num_seqs）、输出长度、
+host 池大小与两项主机内存设置（pinned 分配不取整、不缓存的下限，是否释放 CPU 上的专家原始权重）取自点配置。
+KV 换出用原生 OffloadingConnector 加私有 host 池，不装数值采集、KV 见证、调度器信号与每步日志。保留的测量：
 - 图 5：前端按主机单调时钟记录共同放行时刻与每个请求的首 token、末 token、完成时刻；
 - 图 6(b)：每个 rank 在每次根 forward 前后各记一个 CUDA event（不同步，结束 fence 后再读），
   前端按调度结果记录每步调度的请求数与其中的解码请求数；
@@ -390,6 +390,11 @@ def main():
     environment = driver.launch_environment(config, output, reuse, point_sha256)
     for name in ("FLUXMOE_PP1_LONG_KV_WITNESS", "NCCL_DEBUG", "NCCL_DEBUG_FILE"):
         del environment[name]
+    shape = read_point(inputs)["configuration"]
+    if "pinned_max_cached_size_mb" in shape:
+        # torch 默认把每次 pinned 分配取整到 2 的幂；大于此值的分配不取整，释放时直接归还（空闲表按 2 的幂分桶，不能混入非 2 的幂的块）
+        limit = shape["pinned_max_cached_size_mb"]
+        environment["PYTORCH_ALLOC_CONF"] = f"pinned_max_round_threshold_mb:{limit},pinned_max_cached_size_mb:{limit}"
     for name in ("worker-phases", "host-pool", "paper-signals"):
         (output / "method" / name).mkdir(parents=True)
     write_json(output / "launch.json", dict(versions=versions, point_sha256=point_sha256, env_overrides=environment))

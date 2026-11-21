@@ -4,7 +4,7 @@ import hashlib,json,os,time
 from pathlib import Path
 from fluxmoe.tp2pp1.pp1_contract import *
 from fluxmoe.integrations.tp2ep2 import EP2PagedAdapter,checkpoint_guard,rank_runners,verify_source,inspect_ep2_runner
-from fluxmoe.tp2pp1.pp1_long_config import point_host_memory_node,qualified_long_cache
+from fluxmoe.tp2pp1.pp1_long_config import point_host_memory_node,point_releases_cpu_backups,qualified_long_cache
 from fluxmoe.tp2pp1.host_numa import bind
 from fluxmoe.tp2pp1.pp1_long_runtime_config import validate_long_method_config
 _REGISTERED=False
@@ -107,6 +107,10 @@ def register_pp1_long_cached_loader():
     require(planned['plan']['budget']['total_GPU_bytes']-budget.dense<=free,'current free GPU cannot fit cached PP1 allocation')
     pager=timed('cached_PP1_native_pager_setup',lambda:MixedPager(*weights,rank,cache,planned['plan'],budget,journal))
     adapter=timed('PP1_cached_EP2_VMM_bind',lambda:EP2PagedAdapter(runners,pager,rank,weights))
+    released=point_releases_cpu_backups()
+    if released:
+     # 静态放置的运行中不读 CPU 上的专家原始权重（只在动态改放置与拆卸恢复时用）；在引擎分配 host-KV 之前把存储缩为 0，只留形状
+     timed('CPU_expert_backups_release',lambda:[t.untyped_storage().resize_(0)for g in weights for t in g])
     timed('initialization_completion',lambda:torch.cuda.synchronize(device))
     from fluxmoe.v2_state_bootstrap import prewarm_v2_state_kernels
     bootstrap=timed('owned_V2_kernel_bootstrap',lambda:prewarm_v2_state_kernels(vllm_config,device))
@@ -115,7 +119,7 @@ def register_pp1_long_cached_loader():
       expert_weights=actual,dense_TP_hashes=actual_dense,independent_raw_oracle_verified=True,
       CPU_placement=dict(policy=f'PP1_static_{arm}',plan=planned),cache_rank_view=cache['rank_view'],checkpoint=identity,packed_kernel=kernel,vllm_source_contract=contract,bootstrap=bootstrap,
       bootstrap_requires_resident_model=False,mode=self.mode,server_gpu_validated=False,formal_performance_allowed=False,
-      cpu_restore_backup_bytes=sum(t.numel()*2 for g in weights for t in g)if adapter is not None else 0,
+      cpu_restore_backup_bytes=sum(t.numel()*2 for g in weights for t in g)if adapter is not None else 0,cpu_restore_backups_released=released,
       torch_peak_allocated_bytes=torch.cuda.max_memory_allocated(),torch_peak_reserved_bytes=torch.cuda.max_memory_reserved())
     from fluxmoe.tp2pp1.pp1_runtime import PaperController
     model._fluxmoe_controller=PaperController(model,self.mode,report,adapter,pager)

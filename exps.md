@@ -707,7 +707,7 @@ Steven2007yhq/fluxmoe-repro
 
   每层物化与 H34 基本相同：Bact 多 7，B 的窗口只长 0.36 ms。B 的每层平均 stall 比 H 少 76.3%（论文 B_cfg 64/128 为 39.8–44.8%）；rank 0 第 0–30 层每层 stall 2.2–2.9 ms，第 31 层 6.0 ms，rank 1 从不 stall。H 的 stall 仍全在 CPU 层，第 28–31 层每层 76.1、19.1、76.2、19.1 ms。
 
-  每个 rank 的主机内存（运行结束时 worker 进程在各 NUMA 节点上的驻留量之和）：H 86.9–87.4 GiB，B 的 rank 0 88.5–89.4 GiB、rank 1 84.5–85.3 GiB，比 H34（H 70.9–71.4，B 73.0–73.4 / 69.0–69.3）多约 16 GiB；其中 host-KV 多 5 GiB（17 对 12 GiB/rank），其余约 11 GiB 的来源未查明。
+  每个 rank 的主机内存（运行结束时 worker 进程在各 NUMA 节点上的驻留量之和）：H 86.9–87.4 GiB，B 的 rank 0 88.5–89.4 GiB、rank 1 84.5–85.3 GiB，比 H34（H 70.9–71.4，B 73.0–73.4 / 69.0–69.3）多约 16 GiB，全部来自 host-KV。vLLM 为 32 层各分配一个 pinned 张量，torch 2.13 的 pinned 分配器默认把每次分配向上取整到 2 的幂：这里每层 544 MiB，实占 1 GiB，host-KV 实占 32 GiB/rank；H34 每层 384 MiB，实占 512 MiB，共 16 GiB。按这一取整核算，每 rank 的主机内存由四部分组成：加载时留在 CPU 的本 rank 全部专家原始权重 42 GiB（非 pinned，静态放置的运行中不读），host-KV，pinned 的 CPU 专家（H 6 GiB，B 的 rank 0 / rank 1 为 8 / 4 GiB，均为取整后），以及约 7 GiB 其他内存。两个点、两臂、两个 rank 的实测值都与之相差不到 0.5 GiB。
 - 记录：`results/timing-sweep/P64-L4096-r1.ez57Vnov/fetch.0EwrDaTj/`，`summary.json` 为 `results/timing-sweep/aggregate.py` 的汇总输出（口径同 H34，另含输出分组、活跃批分布与主机内存），逐层逐步数据在各槽的 `layers.json`
 
 ### H36 vLLM-O 基线：首点 B_cfg=32、输出 4096（两卡 TP2/PP1/EP2）

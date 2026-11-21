@@ -2,7 +2,8 @@
 
 GPU KV、运行时预留、主机内存绑定、调度参数、采样种子与原生库都与首点相同；换上新的请求清单，
 max_num_seqs 取 B_cfg，host-KV 取能放下全部请求完整历史与预热请求的最小整 GiB（每 rank），
-因而运行中 host-KV 不会满、不会淘汰。两臂策略随 host-KV 重新生成，点配置更新相应字段。
+因而运行中 host-KV 不会满、不会淘汰。主机内存另设两项：大于 64 MiB 的 pinned 分配不按 2 的幂取整、释放时不缓存；
+加载器建好静态放置后即释放留在 CPU 的专家原始权重。两臂策略随 host-KV 重新生成，点配置更新相应字段。
 用法：python -m fluxmoe.tp2pp1.sweep_point BASE_INPUTS REQUEST_MANIFEST CACHE512_MANIFEST OUT_DIR
 """
 import hashlib
@@ -45,7 +46,8 @@ def main():
 
     shape = point["configuration"]
     shape.update(B_cfg=count, output_tokens_each=output_tokens, max_num_seqs=count,
-                 sampling=dict(shape["sampling"], min_tokens=output_tokens, max_tokens=output_tokens))
+                 sampling=dict(shape["sampling"], min_tokens=output_tokens, max_tokens=output_tokens),
+                 pinned_max_cached_size_mb=64, release_cpu_expert_backups=True)
     point["experiment"] = workload_name(count, output_tokens)
     point["figure_scope"] = [f"Figure 5 Mixtral Bcfg={count} output={output_tokens}",
                              f"Figure 6(b) Mixtral Bcfg={count} output={output_tokens}",
