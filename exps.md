@@ -723,7 +723,7 @@ Steven2007yhq/fluxmoe-repro
 - 代码与输入：commit `014ebbe`；输入由 `python -m fluxmoe.tp2pp1.vllm_o_point {O|O8} <H34 输入> <cache512 清单> <输出>` 生成，H/B 两臂的策略在该提交下与 H34 逐字节相同。点配置 SHA256：O `8b556021852f8762947580d30e4372a485f10c085fd8b49120fbecda8f8379f7`，O8 `562c03de0e1ea82378ee1b12e791323b4fa623041f3491bb3865fbfd04cc43f9`。
 - 各次运行：
   - r1 `results/timing-vllm-o/P32-L4096-r1.1klGtAEI`，commit `014ebbe`，交付包 SHA256 `25a7f36cecb8435fadecb2b5bdd07f7c52a92eb74505aeb965bec2732a6f304d`：顺序为 F1-O、资格核对、F2-O 至 F5-O、F1-O8、O8 资格核对；RUN.sh 等 H35 的会话结束且其 done.utc 存在后才开始。11-20 06:36:32 UTC 启动，等 H35 结束后 F1-O 于 23:10:34 开始。
-  - r2 `results/timing-vllm-o/P32-L4096-r2.qWWnNa8P`，commit `234cbb6`，交付包 SHA256 `80ea6802f1798af568bf114115ddbbe35d2a501e1649eb1198f884e96e1440df`：只重跑 F1-O8 与 O8 资格核对，O8 点配置与 r1 相同。该提交相对 r1 去掉了分页器运行历史的条数上限，计时入口另记 pinned 分配器统计；O8 点配置不带 H37 的两项主机内存设置，主机内存与 O 一致。RUN.sh 等 H37 的会话结束且其 done.utc 存在后才开始。11-21 08:31:13 UTC 启动。
+  - r2 `results/timing-vllm-o/P32-L4096-r2.k25e28IT`，commit `3495175`，交付包 SHA256 `08beec59ed135a0f3171f63b77bc98ecc1fb0d6885a4820d77ce34238af0d176`：只重跑 F1-O8 与 O8 资格核对，O8 点配置与 r1 相同。该提交相对 r1 去掉了分页器运行历史的条数上限，计时入口另记 pinned 分配器统计；O8 点配置不带 H37 的两项主机内存设置，主机内存与 O 一致。RUN.sh 等 H37 的会话结束且其 done.utc 存在后才开始。11-21 09:49:11 UTC 启动。
 - 结果（r1，取回于 `fetch.QyCWtKVb`）：
   - O 的 5 槽都正常完成，每槽约 64 分钟，5,363 步，推理期间各卡上只有本槽的两个 worker。F1-O 与 H34 F1-H 资格核对通过：第 2,830 步之前调度相同，90,560 个输出 token 逐个相同。5 次的均值（95% CI 半宽）：吞吐 36.862（±0.012）tok/s，TTFT 728.0（±1.9）ms，TPOT 701.75（±0.24）ms，解码前向 659.24（±0.22）ms/步，Bact 24.445。H34 同负载下 H 为 59.02 tok/s、前向 414.97 ms，B 为 79.90 tok/s、前向 306.02 ms，即 FluxMoE 的吞吐是 vLLM-O 的 2.17 倍，FluxMoE-H 是 1.60 倍。Bact 比 H34 的 24.75 略小，是因为 KV 少了 134 MiB/卡。每 rank 在绑定节点上的主机内存约 78 GiB。
   - F1-O8 于 07:52:49 UTC 失败，没有结果：分页器每个引擎迭代记一条运行历史，上限 20,000 条，O8 跑了 2.5 小时到达上限。O8 的 KV 每次只放得下约 2 条请求，此时正在生成的是编号 11、12 的两条（已出 3,055 和 1,840 token），总迭代数远超 2 万。O8 资格核对与 done.utc 都没有执行。
@@ -731,17 +731,21 @@ Steven2007yhq/fluxmoe-repro
 
 ### H37 B_cfg 扫描：B_cfg=128、输出 4096（两卡 TP2/PP1/EP2，H/B 两臂）
 
-- 时间与机器：2026-11-21 08:31 UTC 上传并启动，排在 H38 之后；服务器 A40 3/4（NV4），助手经 SSH 执行
+- 时间与机器：2026-11-21 09:49 UTC 上传并启动，排在 H38 之后；服务器 A40 3/4（NV4），助手经 SSH 执行
 - 模型与数据：模型同 H22。请求清单由 `python -m fluxmoe.tp2pp1.freeze_requests 128 4096 <首点清单源目录> <输出>` 生成，按 prompt token 数分层的名额为首点的 4 倍（16–31、32–63、64–95、128–192 各 40、56、28、4 条），包含 H35 的全部 64 条 prompt。prompt 长度 16–170，均值 48.2；全部请求的完整历史为每 rank 33,215 块。清单 SHA256 `c7d8c3a20f34f37e9b27f88e396053861a3ddf3bbe231729ccbe099716c64008`。
 - 内容与方法：协议同 H35。与 H35 相比改四项：请求清单换成上述 128 条；`max_num_seqs` 取 128；host-KV 为每 rank 34 GiB（聚合 68 GiB，34,816 块/rank），运行中不会写满；主机内存另设两项（主机内存的组成见 H35 结果）：
   - 大于 64 MiB 的 pinned 分配不按 2 的幂取整、释放时不缓存，即 worker 环境 `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:64,pinned_max_cached_size_mb:64`。host-KV 每层 1,088 MiB，取整时每 rank 实占 64 GiB。缓存也要关掉，因为 torch 的 pinned 空闲表按 2 的幂分桶取块、不核对块的大小。CPU 专家（224 / 112 MiB）随之不再取整。
   - 加载器建好静态放置后、引擎分配 host-KV 之前，把留在 CPU 的本 rank 全部专家原始权重（42 GiB，非 pinned）的存储缩为 0。它们只在动态改放置与拆卸恢复时用，静态放置的运行中不读。加载器日志的 `CPU_expert_backups_release` 段记有前后的 VmRSS。
 
   预计每 rank 主机内存约 45–48 GiB（H35 为 85–89 GiB）。两项设置只改变没有被读取的内存，计时路径上的拷贝不变，H38 在 B_cfg=64 上检验这一点。另在计时请求前后各记一次 torch pinned 分配器的统计（`torch.cuda.host_memory_stats()`）：`num_host_alloc` 前后相同即计时窗口内没有新的 cudaHostAlloc，`allocated_bytes` 给出 pinned 实占量。GPU KV、运行时预留、主机内存绑定、`max_num_batched_tokens`、采样与 dfloat11 原生库都与 H34 相同；两臂策略只有 host-KV 字段变化。
+
+  为查 B 的慢槽（H34、H35 中 rank 0 的 H2D 在个别槽里整槽慢约 11%，第 0–28 层一律变慢，从运行开始持续到结束；rank 1 也有慢槽，但它从不 stall，不影响前向），本点另加两项观测，都不在计时窗口内：
+  - 每槽在等 GPU 空闲之后、引擎启动之前，以及引擎退出之后，各跑一次 `python -m fluxmoe.tp2pp1.h2d_probe`。每卡一个新进程，按点配置绑定主机内存节点，分配与该卡 B 臂 CPU 专家同样大小和个数的 pinned buffer（rank 0 为 32 个 224 MiB，rank 1 为 32 个 112 MiB），在一条 stream 上逐个拷到 GPU，各拷 10 遍并记每次拷贝的耗时，依次测 rank 0 单独、rank 1 单独、两卡同时。探测与引擎同慢说明是系统状态，只有引擎慢说明与引擎实例的内存分配有关。
+  - 全程每 30 秒记两卡的 PCIe 当前代数与宽度、SM 与显存时钟、温度、功耗与降频原因（`gpu-telemetry.log`）。
 - 超参、种子、环境：同 H34
-- 代码与输入：commit `234cbb6`，扫描点的点配置带上述两项主机内存设置，由计时入口与加载器执行，计时入口记 pinned 分配器统计，分页器的运行历史不设条数上限；点配置由 `python -m fluxmoe.tp2pp1.sweep_point <H34 输入> <清单> <cache512 清单> <输出>` 生成，SHA256 `d33a3eacd22a895034528ca45acbd1d710cf6878a4e7b699875ae7a17a36fca5`。
+- 代码与输入：commit `3495175`，扫描点的点配置带上述两项主机内存设置，由计时入口与加载器执行，计时入口记 pinned 分配器统计，分页器的运行历史不设条数上限；点配置由 `python -m fluxmoe.tp2pp1.sweep_point <H34 输入> <清单> <cache512 清单> <输出>` 生成，SHA256 `d33a3eacd22a895034528ca45acbd1d710cf6878a4e7b699875ae7a17a36fca5`。
 - 各次运行：
-  - r1 `results/timing-sweep/P128-L4096-r1.ij9JHXeo`，commit `234cbb6`，交付包 SHA256 `de7bd83278139dd70f02c80e4245a14977e4e2e9c4741ad2dc7ec13617d30a98`：槽的顺序与资格核对同 H35；RUN.sh 等 H38 的会话结束且其 done.utc 存在后才开始。11-21 08:31:07 UTC 启动。
+  - r1 `results/timing-sweep/P128-L4096-r1.vKk9KyYp`，commit `3495175`，交付包 SHA256 `4977465af4e7b4c890bdb828c80d1eb5823c280392e244299e9500e3214d3b5b`：槽的顺序与资格核对同 H35；RUN.sh 等 H38 的会话结束且其 done.utc 存在后才开始。11-21 09:49:05 UTC 启动。H2D 探测事先在 H38 的 F1-H 结束后、F1-B 开始前（09:47:55 起 36 秒）用本点配置在 GPU 3/4 上试跑过一次：pinned buffer 全在绑定节点上；rank 0 单独时每次拷贝中位数 8.80 ms（26.7 GB/s），但有偶发长尾（最大 38 ms），因此结果另存每次拷贝的耗时。
 
 ### H38 B_cfg=64 新主机内存设置复核（两卡 TP2/PP1/EP2，H/B 两臂）
 
@@ -757,4 +761,4 @@ Steven2007yhq/fluxmoe-repro
   2 个配对，顺序 F1-H、F1-B、F2-B、F2-H，每槽记逐层物化。点配置与 H35 只差两项主机内存设置，H/B 两臂策略与 H35 逐字节相同；代码相对 H35 另有 vLLM-O 的两个提交（只把静态放置推广到 O 臂）和去掉分页器运行历史条数上限的提交。
 - 超参、种子、环境：同 H34
 - 代码与输入：commit `234cbb6`，点配置 SHA256 `3eaad66c2b69316f170ccb410f211a7ca9b776cf850322753c37aaca626745d8`
-- 运行：`results/timing-sweep/P64-L4096-r2.EwP7Acyh`（该点的第二次运行），commit `234cbb6`，交付包 SHA256 `1cbb4c89a968fe812b5a57215ec7fe93afb3548eaa6b257dcb846a5a28b051a8`。11-21 08:31:02 UTC 启动。此前用 `da95e0c` 的同一配置在 08:05 启动过一次，F1-H 加载时释放专家原始权重报“存储不可缩小”：加载器和分页器校验哈希时对原权重取了 numpy 视图，torch 因此把这些存储标记为不可缩小。`234cbb6` 改为对副本取视图，哈希值不变。
+- 运行：`results/timing-sweep/P64-L4096-r2.EwP7Acyh`（该点的第二次运行），commit `234cbb6`，交付包 SHA256 `1cbb4c89a968fe812b5a57215ec7fe93afb3548eaa6b257dcb846a5a28b051a8`。11-21 08:31:02 UTC 启动。F1-H 与 F1-B 之间（09:47:55 起 36 秒）在 GPU 3/4 上试跑过 H37 的 H2D 探测，不在任何槽内，F1-B 的空闲等待因此顺延。此前用 `da95e0c` 的同一配置在 08:05 启动过一次，F1-H 加载时释放专家原始权重报“存储不可缩小”：加载器和分页器校验哈希时对原权重取了 numpy 视图，torch 因此把这些存储标记为不可缩小。`234cbb6` 改为对副本取视图，哈希值不变。
