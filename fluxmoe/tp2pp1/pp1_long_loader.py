@@ -74,7 +74,8 @@ def register_pp1_long_cached_loader():
     reports=[inspect_ep2_runner(r,rank)for r in runners]
     weights=([r.routed_experts.w13_weight.detach()for r in runners],[r.routed_experts.w2_weight.detach()for r in runners])
     require(all(t.device.type=='cpu'and not t.is_pinned()for group in weights for t in group),'CPU backups must be borrowed unpinned storages')
-    def digest(t):return hashlib.sha256(t.detach().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+    # 对副本取 numpy 视图：numpy 视图会把原张量的存储标记为不可缩小，之后无法释放 CPU 上的专家原始权重
+    def digest(t):return hashlib.sha256(t.detach().clone(memory_format=torch.contiguous_format).view(torch.uint8).numpy()).hexdigest()
     actual=timed('loaded_expert_hashes',lambda:[dict(layer=i,w13_sha256=digest(a),w2_sha256=digest(b))for i,(a,b)in enumerate(zip(*weights))])
     oracle=timed('independent_raw_TP_EP_oracle',lambda:expected_hashes(model_config.model,rank))
     require(actual==oracle['experts'],'expert ownership/layout differs from raw checkpoint')

@@ -42,7 +42,8 @@ class MixedPager(HybridCudaMoEPager):
      if global_l in self.residents:
       with self.span('resident_initial_H2D',global_layer=global_l,projection=p):self._views[p][local].copy_(weights[local])
      for e in range(4):
-      key=TensorKey(global_l,e,p);raw=weights[local][e].view(torch.uint8).numpy().tobytes()
+      # 对副本取 numpy 视图，原权重的存储保持可缩小，加载器才能在之后释放它
+      key=TensorKey(global_l,e,p);raw=weights[local][e].clone().view(torch.uint8).numpy()
       require(hashlib.sha256(raw).hexdigest()==self._entries[key]['raw_sha256'],'cache/checkpoint expert bytes differ')
       del raw
       backend=self._snapshot.backends[key]
