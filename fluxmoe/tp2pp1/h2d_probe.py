@@ -53,7 +53,7 @@ def measure(rank, node, alloc_conf, barrier, queue):
     ms = [b.elapsed_time(e) for b, e in events]
     queue.put(dict(rank=rank, node=node, gpu=GPU_UUIDS[rank], buffer_bytes=size, copies=len(ms),
                    mean_ms=statistics.fmean(ms), median_ms=statistics.median(ms), min_ms=min(ms), max_ms=max(ms),
-                   GB_per_s=size / statistics.fmean(ms) / 1e6, host_numa_bytes=placement()))
+                   GB_per_s=size / statistics.fmean(ms) / 1e6, host_numa_bytes=placement(), copy_ms=ms))
 
 
 def run(ranks, nodes, alloc_conf):
