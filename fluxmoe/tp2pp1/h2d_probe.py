@@ -1,6 +1,6 @@
 """按 B 臂的拷贝模式单独测 H2D 带宽，放在计时槽前后各跑一次。
 
-每卡一个新进程，按点配置绑定主机内存节点，分配与该卡 B 臂 CPU 专家同样大小、同样个数的 pinned buffer
+每卡一个新进程，卡与主机内存节点都按点配置，分配与该卡 B 臂 CPU 专家同样大小、同样个数的 pinned buffer
 （rank 0 为 32 个 gate_up，每个 224 MiB；rank 1 为 32 个 down，每个 112 MiB），在一条 stream 上逐个拷到 GPU，
 用 CUDA event 计每次拷贝。依次测 rank 0 单独、rank 1 单独、两卡同时。与槽内逐层的 CPU 卸载时间对照：
 探测与引擎同慢说明是系统状态，只有引擎慢说明与引擎实例的内存分配有关。
@@ -22,8 +22,8 @@ BUFFERS = 32
 PASSES = 10
 
 
-def measure(rank, node, alloc_conf, barrier, queue):
-    os.environ["CUDA_VISIBLE_DEVICES"] = GPU_UUIDS[rank]
+def measure(rank, gpu, node, alloc_conf, barrier, queue):
+    os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     if alloc_conf:
         os.environ["PYTORCH_ALLOC_CONF"] = alloc_conf
     from fluxmoe.tp2pp1.host_numa import bind, placement
@@ -51,15 +51,15 @@ def measure(rank, node, alloc_conf, barrier, queue):
                 events.append((begin, end))
     stream.synchronize()
     ms = [b.elapsed_time(e) for b, e in events]
-    queue.put(dict(rank=rank, node=node, gpu=GPU_UUIDS[rank], buffer_bytes=size, copies=len(ms),
+    queue.put(dict(rank=rank, node=node, gpu=gpu, buffer_bytes=size, copies=len(ms),
                    mean_ms=statistics.fmean(ms), median_ms=statistics.median(ms), min_ms=min(ms), max_ms=max(ms),
                    GB_per_s=size / statistics.fmean(ms) / 1e6, host_numa_bytes=placement(), copy_ms=ms))
 
 
-def run(ranks, nodes, alloc_conf):
+def run(ranks, gpus, nodes, alloc_conf):
     context = multiprocessing.get_context("spawn")
     barrier, queue = context.Barrier(len(ranks)), context.Queue()
-    workers = [context.Process(target=measure, args=(r, nodes[r], alloc_conf, barrier, queue)) for r in ranks]
+    workers = [context.Process(target=measure, args=(r, gpus[r], nodes[r], alloc_conf, barrier, queue)) for r in ranks]
     for w in workers:
         w.start()
     pending = list(workers)
@@ -77,11 +77,11 @@ def run(ranks, nodes, alloc_conf):
 def main():
     point, output = Path(sys.argv[1]), Path(sys.argv[2])
     shape = json.loads(point.read_text())["configuration"]
-    nodes = shape["host_memory_nodes"]
+    gpus, nodes = shape.get("gpu_uuids", GPU_UUIDS), shape["host_memory_nodes"]
     limit = shape.get("pinned_max_cached_size_mb")
     alloc_conf = f"pinned_max_round_threshold_mb:{limit},pinned_max_cached_size_mb:{limit}" if limit else None
-    result = dict(buffers=BUFFERS, passes=PASSES, alone=[*run([0], nodes, alloc_conf), *run([1], nodes, alloc_conf)],
-                  concurrent=run([0, 1], nodes, alloc_conf))
+    result = dict(buffers=BUFFERS, passes=PASSES, alone=[*run([0], gpus, nodes, alloc_conf), *run([1], gpus, nodes, alloc_conf)],
+                  concurrent=run([0, 1], gpus, nodes, alloc_conf))
     output.write_text(json.dumps(result, indent=2) + "\n")
 
 

@@ -39,6 +39,7 @@ PASS = "PP1_LONG_METHOD_EVIDENCE_PASSED_REFERENCE_PENDING"
 ARMS = ("H", "B")
 POINT_SHA256 = "e4d0f16f27caf0f2fc218ffd9573a2bfd45bced5658e66afa54dbda9a5a26d97"
 SHORT_REUSE_SHA256 = "0611e6079761b3c8b8428cc2326aa23743d2dbb1a607782abf06e08ff6cb30dc"
+# 点配置未给 gpu_uuids 时用的卡对（GPU 3/4），按 rank 顺序
 GPU_UUIDS = ("GPU-49a16f24-98bf-794a-4ad0-e62d6dff5dec", "GPU-ea48857b-eef3-58d7-2b1d-02dc57f56d46")
 LIMITS = dict(owned_rss_cap_bytes=160 * GIB, work_cap_bytes=16 * GIB,
               numeric_cap_bytes=3 * GIB, host_kv_bytes=HOST_KV)
@@ -235,7 +236,7 @@ def launch_environment(config, work, reuse, point_sha256=POINT_SHA256):
     method = work / "method"
     arm = config["arm"]
     return {
-        "CUDA_VISIBLE_DEVICES": ",".join(GPU_UUIDS),
+        "CUDA_VISIBLE_DEVICES": ",".join(config["gpu_uuids"]),
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "CUDA_HOME": "/usr/local/cuda",
         "CUDA_MODULE_LOADING": "EAGER",

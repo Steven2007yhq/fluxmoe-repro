@@ -381,7 +381,8 @@ def main():
     from fluxmoe.tp2pp1 import pp1_long_driver as driver
 
     inputs = args.inputs.resolve()
-    config = dict(schema=1, arm=args.arm, gpu_uuids=list(driver.GPU_UUIDS), checkpoint=args.checkpoint,
+    gpu_uuids = read_point(inputs)["configuration"].get("gpu_uuids", list(driver.GPU_UUIDS))
+    config = dict(schema=1, arm=args.arm, gpu_uuids=gpu_uuids, checkpoint=args.checkpoint,
                   inputs=str(inputs), request_manifest=str(inputs / "REQUEST_MANIFEST.json"),
                   source_contract=str(inputs / "TARGET_KV_CAPABILITY.json"))
     output.mkdir(parents=True)
