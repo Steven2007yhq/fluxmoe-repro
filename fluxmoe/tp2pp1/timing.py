@@ -122,6 +122,7 @@ def timing_begin(worker, layers=False):
     timing["state"].update(active=True, events=[])
     controller = worker.model_runner.model._fluxmoe_controller
     timing["counters"] = dict(controller.pager.counters)
+    timing["pinned"] = torch.cuda.host_memory_stats()
     controller.layer_profile = LayerTiming() if layers else None
     return timing["rank"]
 
@@ -140,8 +141,10 @@ def timing_end(worker):
     pager = controller.pager
     counters = {key: value - timing["counters"][key] for key, value in pager.counters.items()}
     forward_ms = [start.elapsed_time(end) for start, end in state["events"]]
+    # torch pinned 分配器在计时请求前后的统计：num_host_alloc 不变即计时窗口内没有新的 cudaHostAlloc
+    pinned = dict(begin=timing["pinned"], end=torch.cuda.host_memory_stats())
     return dict(rank=timing["rank"], forward_ms=forward_ms, pager_counters=counters, memory=timing_memory(worker),
-                host_numa_bytes=placement(), layers=None if recorder is None else recorder.steps)
+                host_numa_bytes=placement(), pinned_host_stats=pinned, layers=None if recorder is None else recorder.steps)
 
 
 def timing_reset_peak(worker):
@@ -352,6 +355,7 @@ def run_engine(arm, inputs, output, run_id, probe=False, layer_timing=False):
             status="completed", arm=arm, run_id=run_id, installed=installed, drain_steps=drain_steps,
             layer_timing=layer_timing, load_seconds=(loaded - started) / 1e9, warmup_seconds=(warmed - loaded) / 1e9,
             host_numa_bytes=[rank["host_numa_bytes"] for rank in ranks],
+            pinned_host_stats=[rank["pinned_host_stats"] for rank in ranks],
             request_tokens_sha256={row["external_id"].rsplit(".", 1)[1]: sha256(json.dumps(row["token_ids"]).encode()).hexdigest()
                                    for row in results["requests"]},
             **summary))
