@@ -71,7 +71,6 @@ class MixedPager(HybridCudaMoEPager):
  def begin_iteration(self):
   require(not self.state.metadata.has_pending,'unpublished backend state')
   self.collect_retired();self._snapshot=self.state.snapshot()
-  require(len(self.history)<20000,'paper runtime history cap reached')
   self.history.append(dict(event='iteration_begin',iteration=self._iteration+1,version=self._snapshot.version,resident_layers=sorted(self.residents),budget=self.live_budget()))
   super().begin_iteration()
  def prefetch(self,layer):
