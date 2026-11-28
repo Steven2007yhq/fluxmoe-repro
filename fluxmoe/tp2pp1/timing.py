@@ -1,4 +1,4 @@
-"""两卡 TP2/PP1/EP2 的 H/B/O/O8 计时入口（O、O8 为 vLLM-O 基线的两种卸载层数）：B_cfg 条 ShareGPT 请求 × 每条固定输出，关闭全部诊断。
+"""两卡 TP2/PP1/EP2 的 H/B/O/O7 计时入口（O、O7 为 vLLM-O 基线的两种卸载层数）：B_cfg 条 ShareGPT 请求 × 每条固定输出，关闭全部诊断。
 
 加载、静态放置、KV 预算与引擎参数与 H22/H28 的长负载相同；请求清单、B_cfg（即 max_num_seqs）、输出长度、
 host 池大小与两项主机内存设置（pinned 分配不取整、不缓存的下限，是否释放 CPU 上的专家原始权重）取自点配置。
@@ -368,7 +368,7 @@ def run_engine(arm, inputs, output, run_id, probe=False, layer_timing=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arm", choices=("H", "B", "O", "O8"), required=True)
+    parser.add_argument("--arm", choices=("H", "B", "O", "O7"), required=True)
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", type=Path, required=True)

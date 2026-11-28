@@ -19,7 +19,7 @@ B_OPERATION = Path("/run/media/steve/Lenovo/FluxMoE论文复现/results/codex-fo
 CACHE = A_PACKAGE/"origin/cache512.target-manifest.json"
 PAPER = Path("/run/media/steve/Lenovo/FluxMoE论文复现/fluxmoe.pdf")
 POINT = "M-A40-P32-L4096-HB"
-ARM = {"H":"A","B":"B","O":"O","O8":"O8"}
+ARM = {"H":"A","B":"B","O":"O","O7":"O7"}
 GIB = 2**30
 GPU_KV = 4*GIB
 HOST_KV = 24*GIB
@@ -61,7 +61,7 @@ def long_policy(cache, arm, gpu_kv=GPU_KV, runtime=2*GIB, host_kv=HOST_KV):
     from fluxmoe.tp2pp1.pp1_cache import cache_view, load_exact
     from fluxmoe.tp2pp1.pp1_policy import Budget, specs_from_manifest, text_key
 
-    need(arm in ARM,"long scope requires H, B, O or O8")
+    need(arm in ARM,"long scope requires H, B, O or O7")
     source, prior = load_exact(cache,ARM[arm])
     view = cache_view(source)
     ranks = {}

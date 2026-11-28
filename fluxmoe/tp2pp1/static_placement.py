@@ -48,8 +48,8 @@ def _source(source_identity):
 
 
 # vLLM-O：末若干层整层放 CPU，其余层 BF16 常驻，键为臂名、值为第一个 CPU 层。A40 上论文的 12.5%（末 4 层）在 90% 显存预算内
-# 放不下（见 exps.md H36）：主对照 O 放末 12 层，GPU KV 与 FluxMoE 相当；O8 放末 8 层，是放得下的最少层数
-O_FIRST_CPU_LAYER = {'O': 20, 'O8': 24}
+# 放不下（见 exps.md H36、H39）：主对照 O 放末 13 层，GPU KV 与 FluxMoE 最接近；O7 放末 7 层，是放得下的最少层数
+O_FIRST_CPU_LAYER = {'O': 19, 'O7': 25}
 
 
 def cpu_key(arm, rank, layer, expert, projection):

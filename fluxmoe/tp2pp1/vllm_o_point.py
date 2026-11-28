@@ -1,9 +1,9 @@
 """由某个 H/B 点的输入生成同一负载下 vLLM-O 基线的输入目录。
 
-vLLM-O 前面的层 BF16 常驻 GPU，末若干层整层放 CPU（O 为末 12 层，O8 为末 8 层），第 l 层释放时预取第 l+2 层（两块共用缓冲）。
+vLLM-O 前面的层 BF16 常驻 GPU，末若干层整层放 CPU（O 为末 13 层，O7 为末 7 层），第 l 层释放时预取第 l+2 层（两块共用缓冲）。
 请求清单、host-KV、运行时预留、主机内存绑定、调度参数与原生库都与该点相同；GPU KV 取这一布局在 90% 显存预算内
 两 rank 都能放下的最大值（按 MiB 取整）。
-用法：python -m fluxmoe.tp2pp1.vllm_o_point ARM BASE_INPUTS CACHE512_MANIFEST OUT_DIR（ARM 为 O 或 O8）
+用法：python -m fluxmoe.tp2pp1.vllm_o_point ARM BASE_INPUTS CACHE512_MANIFEST OUT_DIR（ARM 为 O 或 O7）
 """
 import hashlib
 import json
