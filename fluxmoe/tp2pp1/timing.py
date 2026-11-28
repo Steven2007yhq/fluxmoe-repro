@@ -154,14 +154,17 @@ def timing_reset_peak(worker):
 
 
 def timing_memory(worker):
-    """设备显存：torch 分配器之外的占用（VMM、压缩源、CUDA 上下文等）加上 torch 保留量的峰值，即上次重置以来的峰值占用。"""
+    """设备显存：torch 分配器之外的占用（VMM、压缩源、CUDA 上下文等）加上 torch 保留量的峰值，即上次重置以来的峰值占用。
+    init_used_bytes 为 vLLM 初始显存快照（建好 CUDA 上下文与 NCCL 之后、加载模型之前）时的占用，vLLM 的 90% 预算不含这部分。"""
     import torch
     torch.cuda.synchronize()
     free, total = torch.cuda.mem_get_info()
     other = total - free - torch.cuda.memory_reserved()
+    init = worker.init_snapshot
     return dict(rank=worker._timing["rank"], total_bytes=total, used_bytes=total - free, non_torch_bytes=other,
                 torch_peak_reserved_bytes=torch.cuda.max_memory_reserved(),
-                peak_used_bytes=torch.cuda.max_memory_reserved() + other)
+                peak_used_bytes=torch.cuda.max_memory_reserved() + other,
+                init_used_bytes=init.total_memory - init.free_memory)
 
 
 def record_steps(scheduler, rows):

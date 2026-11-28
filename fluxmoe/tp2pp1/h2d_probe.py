@@ -1,7 +1,7 @@
 """按 B 臂的拷贝模式单独测 H2D 带宽，放在计时槽前后各跑一次。
 
-每卡一个新进程，卡与主机内存节点都按点配置，分配与该卡 B 臂 CPU 专家同样大小、同样个数的 pinned buffer
-（rank 0 为 32 个 gate_up，每个 224 MiB；rank 1 为 32 个 down，每个 112 MiB），在一条 stream 上逐个拷到 GPU，
+每卡一个新进程，卡与主机内存节点都按点配置，按层序分配与该卡 B 臂 CPU 专家同样大小的 pinned buffer
+（每层一个，gate_up 224 MiB、down 112 MiB，两卡按层交替），在一条 stream 上逐个拷到 GPU，
 用 CUDA event 计每次拷贝。依次测 rank 0 单独、rank 1 单独、两卡同时。与槽内逐层的 CPU 卸载时间对照：
 探测与引擎同慢说明是系统状态，只有引擎慢说明与引擎实例的内存分配有关。
 用法：python -m fluxmoe.tp2pp1.h2d_probe POINT.json OUTPUT.json
@@ -14,11 +14,10 @@ import statistics
 import sys
 from pathlib import Path
 
+from fluxmoe.tp2pp1.pp1_cache import cpu_keys
 from fluxmoe.tp2pp1.pp1_long_driver import GPU_UUIDS
+from fluxmoe.tp2pp1.pp1_policy import RAW
 
-MIB = 2**20
-BUFFER_BYTES = (224 * MIB, 112 * MIB)  # B 臂 rank 0 每层一个 gate_up，rank 1 每层一个 down
-BUFFERS = 32
 PASSES = 10
 
 
@@ -29,15 +28,15 @@ def measure(rank, gpu, node, alloc_conf, barrier, queue):
     from fluxmoe.tp2pp1.host_numa import bind, placement
     bind(node)
     import torch
-    size = BUFFER_BYTES[rank]
-    sources = [torch.empty(size, dtype=torch.uint8, pin_memory=True) for _ in range(BUFFERS)]
+    sizes = [RAW[key.projection] for key in cpu_keys(rank, "B")]
+    sources = [torch.empty(size, dtype=torch.uint8, pin_memory=True) for size in sizes]
     for s in sources:
         s.fill_(1)
-    target = torch.empty(size, dtype=torch.uint8, device="cuda")
+    target = torch.empty(max(sizes), dtype=torch.uint8, device="cuda")
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         for s in sources:  # 预热一遍
-            target.copy_(s, non_blocking=True)
+            target[:s.numel()].copy_(s, non_blocking=True)
     stream.synchronize()
     barrier.wait()
     events = []
@@ -46,14 +45,14 @@ def measure(rank, gpu, node, alloc_conf, barrier, queue):
             for s in sources:
                 begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 begin.record(stream)
-                target.copy_(s, non_blocking=True)
+                target[:s.numel()].copy_(s, non_blocking=True)
                 end.record(stream)
                 events.append((begin, end))
     stream.synchronize()
     ms = [b.elapsed_time(e) for b, e in events]
-    queue.put(dict(rank=rank, node=node, gpu=gpu, buffer_bytes=size, copies=len(ms),
+    queue.put(dict(rank=rank, node=node, gpu=gpu, buffer_bytes=sizes, copies=len(ms),
                    mean_ms=statistics.fmean(ms), median_ms=statistics.median(ms), min_ms=min(ms), max_ms=max(ms),
-                   GB_per_s=size / statistics.fmean(ms) / 1e6, host_numa_bytes=placement(), copy_ms=ms))
+                   GB_per_s=sum(sizes) * PASSES / sum(ms) / 1e6, host_numa_bytes=placement(), copy_ms=ms))
 
 
 def run(ranks, gpus, nodes, alloc_conf):
@@ -80,7 +79,7 @@ def main():
     gpus, nodes = shape.get("gpu_uuids", GPU_UUIDS), shape["host_memory_nodes"]
     limit = shape.get("pinned_max_cached_size_mb")
     alloc_conf = f"pinned_max_round_threshold_mb:{limit},pinned_max_cached_size_mb:{limit}" if limit else None
-    result = dict(buffers=BUFFERS, passes=PASSES, alone=[*run([0], gpus, nodes, alloc_conf), *run([1], gpus, nodes, alloc_conf)],
+    result = dict(passes=PASSES, alone=[*run([0], gpus, nodes, alloc_conf), *run([1], gpus, nodes, alloc_conf)],
                   concurrent=run([0, 1], gpus, nodes, alloc_conf))
     output.write_text(json.dumps(result, indent=2) + "\n")
 

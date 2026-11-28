@@ -63,7 +63,8 @@ def cpu_key(arm, rank, layer, expert, projection):
         return layer >= 28
     if arm in O_FIRST_CPU_LAYER:
         return layer >= O_FIRST_CPU_LAYER[arm]
-    return expert == 0 and projection == ('gate_up' if rank % 2 == 0 else 'down')
+    # B：每层一张卡放 expert 0 的 gate_up、另一张放 expert 0 的 down，按层交替，两张卡的 CPU 字节相同（论文 §6.1、§4.2）
+    return expert == 0 and projection == ('gate_up' if (rank + layer) % 2 == 0 else 'down')
 
 
 def expected(rank, arm):
