@@ -1021,3 +1021,14 @@ Steven2007yhq/fluxmoe-repro
     - 运行时预留的组成：H39 探测的峰值去掉快照时占用、dense、KV、两块复用层与压缩源后为 2,009 MiB，其中 torch 激活与工作区 1,776 MiB，快照后新增的非 torch 占用 233 MiB。torch 部分里，vLLM 0.29 triton fused_moe 的两块中间缓冲按一步的 token 数 \(M\) 一次分配、不分块，共 \(M\times 2\times(28{,}672+14{,}336)\times 2\) B，\(M=8{,}192\) 时为 1,344 MiB；其余 432 MiB 主要是隐状态大小的激活。
     - 推断：除运行时预留外，各项都与论文给出的一致，差额应在运行时预留（论文按拟合约 0.6–1.1 GiB，我们 2.0 GiB）。最可能的原因是每步最大 token 数（`max_num_batched_tokens`）：探测的峰值出现在一步满额 prefill，我们取 8,192，与 vLLM 0.29 在 48 GB 卡上 `LLM` 类的默认值相同；同一版本 API server 的默认值为 2,048；论文没有给出取值。假设 torch 部分与 \(M\) 成正比：\(M=4{,}096\) 时 KV 多 888 MiB，模型给出 B_cfg=64、128、256 为 45.9、59.4、67.9；\(M=2{,}048\) 时多 1,332 MiB，为 46.8、60.4、69.7。两者都在读数范围内，从论文无法确定是哪个值。这一条是推断，没有在服务器上实测较小 \(M\) 的运行时预留。
 - 记录：结果即上表，由上述命令在本机输出
+
+### H45 新设置下的 B_cfg=256、输出 4096（两卡 TP2/PP1/EP2，H/B 两臂）
+
+- 时间与机器：2026-12-07 准备；服务器 A40 3/4（NV4），助手经 SSH 执行
+- 模型与数据：模型同 H22。请求清单由 `python -m fluxmoe.tp2pp1.freeze_requests 256 4096 <首点清单源目录> <输出>` 生成，源目录为 `results/codex-four-thread-handoff.TbHV6Yvp/work/01-rope-owner/pp1-long-p32-l4096.kTmCeXpc`。按 prompt token 数分层的名额为首点的 8 倍（16–31、32–63、64–95、128–192 各 80、112、56、8 条），包含 H37 的全部 128 条 prompt。prompt 长度 16–185，均值 48.7，共 12,474 token；全部请求的完整历史为每 rank 66,447 块。清单 SHA256 `adfb1831ca84a0bf4b543682a4e9cd2fb8e9cccac61f12c520f99ae3f0149eb4`。同一命令取 128 时与 H37 的清单逐字节相同。
+- 内容与方法：协议同 H43：每臂 5 次正式运行，配对内先后交替，第一对跑完后做资格核对，每槽都开逐层计时。与 H43 相比只改请求清单、`max_num_seqs`（256）与 host-KV（每 rank 67 GiB，聚合 134 GiB，运行中不会写满）；GPU KV 9,284 MiB/rank、运行时预留、主机内存绑定（rank 0 节点 7、rank 1 节点 4）、`max_num_batched_tokens` 8192、采样与原生库都相同，两臂策略只有 host-KV 字段变化。计时入口用 H43 r8 起的启动方式。prompt 共 12,474 token，超过 8,192，开头的 prefill 分两步。H44 的 KV 容量模型预测 Bact 66.0、15,888 步，论文图 6(b) 约 67.4。
+  - 主机内存预估：每 rank 约 79 GiB（host-KV 67、CPU 专家 5.25、其他约 7），节点 7 上共约 84 GiB（含 rank 1 绑定之前分配的约 5 GiB），节点 4 上约 75 GiB。两节点各 126 GiB，准备时空闲 52.7、48.3 GiB，另有约 61、74 GiB 页缓存可回收。另一用户若在这两个节点上占用大量不可回收的内存，可能像 H37 r2 那样被 OOM 杀掉。
+  - 用时预估：按 P128 每步的时长外推，H 每槽约 2.2 小时，B 约 1.4 小时，加上空闲等待，10 槽约 19 小时。
+- 超参、种子、环境：同 H43
+- 代码与输入：交付包中的代码与 H43 r8 相同（commit `d71327e`）。点配置由 `python -m fluxmoe.tp2pp1.sweep_point <H40 输入> <上述清单> <cache512 清单> <输出>` 生成，H40 输入为 `results/timing-sweep/P32-L4096-r1.1XwBLUJ8/package/inputs`，cache512 清单为 `results/tp2pp1-short-a1-prep.IkcIlWaU/origin/cache512.target-manifest.json`；同一命令换成 H37 清单时，输出与 H43 r6 的输入逐字节相同。点配置 SHA256 `c2bce048c0b990a79c6d24ec904430cd20b2708174214d22ea7f4daa157d483d`。
+- 运行：`results/timing-sweep/P256-L4096-r1.109GaSo1`，交付包 SHA256 `02383a6a89dce82a1ca9c441dd6b416c2ec3fb0c38b9d9ef90dd3470df46a1ae`。与 H43 r6 只差 RUN.sh（等 H43 r8 跑完；另记各 NUMA 节点的空闲内存、页缓存与 loadavg）、`host_numa.py`、`timing.py` 与输入。12-07 上传，服务器上核对过包内哈希，以及点配置与两臂策略、请求清单的绑定，尚未启动。
