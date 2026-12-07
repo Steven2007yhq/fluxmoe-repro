@@ -405,7 +405,13 @@ def main():
         environment["PYTORCH_ALLOC_CONF"] = f"pinned_max_round_threshold_mb:{limit},pinned_max_cached_size_mb:{limit}"
     for name in ("worker-phases", "host-pool", "paper-signals"):
         (output / "method" / name).mkdir(parents=True)
-    write_json(output / "launch.json", dict(versions=versions, point_sha256=point_sha256, env_overrides=environment))
+    host_start = None
+    if "host_memory_nodes" in shape:
+        from fluxmoe.tp2pp1.host_numa import pin_start
+        # rank 0 的节点：此前各槽两 rank 绑定之前分配的内存都在这里
+        host_start = pin_start(shape["host_memory_nodes"][0])
+    write_json(output / "launch.json", dict(versions=versions, point_sha256=point_sha256, env_overrides=environment,
+                                            host_start=host_start))
     argv = [sys.executable, "-B", "-m", "fluxmoe.tp2pp1.timing", "--engine", "--arm", args.arm, "--inputs", str(inputs),
             "--checkpoint", args.checkpoint, "--output", str(output), "--run-id", args.run_id, *(["--probe"] if args.probe else []),
             *(["--layer-timing"] if args.layer_timing else [])]
