@@ -1031,4 +1031,4 @@ Steven2007yhq/fluxmoe-repro
   - 用时预估：按 P128 每步的时长外推，H 每槽约 2.2 小时，B 约 1.4 小时，加上空闲等待，10 槽约 19 小时。
 - 超参、种子、环境：同 H43
 - 代码与输入：交付包中的代码与 H43 r8 相同（commit `d71327e`）。点配置由 `python -m fluxmoe.tp2pp1.sweep_point <H40 输入> <上述清单> <cache512 清单> <输出>` 生成，H40 输入为 `results/timing-sweep/P32-L4096-r1.1XwBLUJ8/package/inputs`，cache512 清单为 `results/tp2pp1-short-a1-prep.IkcIlWaU/origin/cache512.target-manifest.json`；同一命令换成 H37 清单时，输出与 H43 r6 的输入逐字节相同。点配置 SHA256 `c2bce048c0b990a79c6d24ec904430cd20b2708174214d22ea7f4daa157d483d`。
-- 运行：`results/timing-sweep/P256-L4096-r1.109GaSo1`，交付包 SHA256 `02383a6a89dce82a1ca9c441dd6b416c2ec3fb0c38b9d9ef90dd3470df46a1ae`。与 H43 r6 只差 RUN.sh（等 H43 r8 跑完；另记各 NUMA 节点的空闲内存、页缓存与 loadavg）、`host_numa.py`、`timing.py` 与输入。12-07 上传，服务器上核对过包内哈希，以及点配置与两臂策略、请求清单的绑定，尚未启动。
+- 运行：`results/timing-sweep/P256-L4096-r1.109GaSo1`，交付包 SHA256 `02383a6a89dce82a1ca9c441dd6b416c2ec3fb0c38b9d9ef90dd3470df46a1ae`。与 H43 r6 只差 RUN.sh（等 H43 r8 跑完；另记各 NUMA 节点的空闲内存、页缓存与 loadavg）、`host_numa.py`、`timing.py` 与输入。12-07 上传，服务器上核对过包内哈希，以及点配置与两臂策略、请求清单的绑定。12-07 06:28:12 UTC 启动，等 H43 r8 的会话结束且其 done.utc 存在后才开始。
